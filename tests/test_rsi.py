@@ -73,8 +73,11 @@ class CompareTests(unittest.TestCase):
         baseline = {"scenarios": [record("a", 0.90)]}
         updated, _ = BENCH.ratchet(card(record("a", 0.90), record("new", 0.0, passed=False)), baseline)
         self.assertEqual([item["id"] for item in updated["scenarios"]], ["a"])
-        updated, _ = BENCH.ratchet(card(record("a", 0.90), record("new", 0.97)), baseline)
+        updated, changes = BENCH.ratchet(card(record("a", 0.90), record("new", 0.97)), baseline)
         self.assertEqual([item["id"] for item in updated["scenarios"]], ["a", "new"])
+        # 旧场景没变好时，新增的通过场景也必须触发写入，否则它永远没有退步保护。
+        self.assertEqual(len(changes), 1)
+        self.assertIn("新增场景", changes[0])
 
     def test_ratchet_ignores_noise_within_tolerance(self):
         baseline = {"scenarios": [record("a", 0.90)]}

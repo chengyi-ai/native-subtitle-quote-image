@@ -95,6 +95,8 @@ python scripts/rsi_bench.py --check
 
 `source:rsi` 视同维护者控制的入口：开启 `AGENT_AUTO_IMPLEMENT` 时，规模 S/M、风险非 high 的提案会被自动编码，否则等维护者加 `agent:implement`。
 
+**信任边界**：RSI 提案的证据（场景、指标、分数）由 `rsi_propose.py` 对照 scorecard 校验，但 `problem`、`mechanism`、`plan` 等文字是 Agent 写的。Agent 读过可被他人编辑的 issue 历史，而禁用词检查只扫 `plan`，换个说法就能绕过。所以这些文字进入自动编码时，真正兜底的是：`AGENT_AUTO_IMPLEMENT` 开关、规模和风险条件、编码 Agent 不能改 `bench/` 与 `.github/`、CI 的 `rsi-bench` 退步检查，以及合并前的人工审批。建议先保持 `AGENT_AUTO_IMPLEMENT` 关闭，手动给 RSI 提案加 `agent:implement`，跑过几轮、确认提案质量后再开启自动编码。
+
 ## 什么时候自动进入编码
 
 评估结论同时满足以下条件，Agent 才会**不经人工**直接开始编码：

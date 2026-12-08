@@ -420,7 +420,10 @@ def compare(current, baseline, tolerance=TOLERANCE, require_all=True, metric_tol
 
 
 def ratchet(card, baseline, tolerance=TOLERANCE):
-    """只升不降地更新基线：某场景明显变好（超过容差）才抬高它。返回 (新基线, 抬高的场景列表)。"""
+    """只升不降地更新基线：某场景明显变好（超过容差）才抬高它，新增且通过的场景直接写入。
+
+    返回 (新基线, 变化列表)；变化列表非空就该写文件。
+    """
     previous = {r["id"]: r for r in baseline.get("scenarios", [])}
     raised, scenarios = [], []
     for record in card["scenarios"]:
@@ -434,6 +437,8 @@ def ratchet(card, baseline, tolerance=TOLERANCE):
             entry = {key: old[key] for key in ("id", "passed", "score", "metrics") if key in old}
         elif old:
             raised.append(f"{record['id']}: {old.get('score', 0):.3f} → {record['score']:.3f}")
+        else:
+            raised.append(f"{record['id']}: 新增场景 {record['score']:.3f}")
         scenarios.append(entry)
     score = round(sum(item["score"] for item in scenarios) / len(scenarios), 4) if scenarios else 0.0
     return {"score": score, "scenarios": scenarios}, raised
