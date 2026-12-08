@@ -103,6 +103,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: agent-triage-${{ env.ISSUE }}
+          # .agent-out/ 是隐藏目录：upload-artifact v4.4+ 默认跳过隐藏文件，不显式打开 apply job 就拿不到结论。
+          include-hidden-files: true
           path: .agent-out/triage.json
           if-no-files-found: error
           overwrite: true

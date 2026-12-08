@@ -232,6 +232,8 @@ class WorkflowIsolationTests(unittest.TestCase):
         self.assertNotIn("apply_triage.py", jobs["assess"])
         self.assertNotIn("issues: write", jobs["assess"])
         self.assertIn("actions/upload-artifact", jobs["assess"])
+        # 结论在隐藏目录 .agent-out/ 下，upload-artifact v4.4+ 默认会跳过。
+        self.assertIn("include-hidden-files: true", jobs["assess"])
 
     def test_triage_apply_job_has_no_agent_secrets(self):
         apply = workflow_jobs(".github/workflows/agent-triage.yml")["apply"]
