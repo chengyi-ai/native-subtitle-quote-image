@@ -292,6 +292,14 @@ class GuardrailTests(unittest.TestCase):
         self.assertNotIn("ANTHROPIC_API_KEY", register)
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", register)
 
+    def test_artifacts_from_hidden_dirs_are_uploaded(self):
+        text = (ROOT / ".github/workflows/agent-rsi.yml").read_text(encoding="utf-8")
+        uploads = text.split("actions/upload-artifact@")[1:]
+        self.assertEqual(len(uploads), 2)
+        for block in uploads:
+            # .bench/ 与 .agent-out/ 都是隐藏目录，upload-artifact v4.4+ 默认会跳过。
+            self.assertIn("include-hidden-files: true", block.split("\n      - ")[0])
+
     def test_rsi_label_and_trusted_source(self):
         labels = {label["name"] for label in json.loads((ROOT / ".github/labels.json").read_text(encoding="utf-8"))}
         self.assertIn(PROPOSE.LABEL, labels)
