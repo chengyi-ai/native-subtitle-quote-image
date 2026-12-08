@@ -13,3 +13,4 @@ final_contact_sheet.jpg
 .agent-in/
 .agent-out/
 dist/
+.bench/

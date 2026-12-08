@@ -514,7 +514,7 @@ Windows 等默认编码不是 UTF-8 的系统（如简体中文 Windows 的 GBK�
 
 ## 反馈与贡献
 
-欢迎在 [Issues](https://github.com/chengyi-ai/native-subtitle-quote-image/issues) 提问题或建议，渲染问题请附上出问题那一页的截图；也可以在社交媒体上直接找作者反馈。新 issue 会由 Agent 自动评估可行性，符合条件的需求由 Agent 编码、测试并提交 PR，维护者审查合并后自动发版。完整流程见 [Agent 工作流说明](docs/agent-workflow.md)。
+欢迎在 [Issues](https://github.com/chengyi-ai/native-subtitle-quote-image/issues) 提问题或建议，渲染问题请附上出问题那一页的截图；也可以在社交媒体上直接找作者反馈。新 issue 会由 Agent 自动评估可行性，符合条件的需求由 Agent 编码、测试并提交 PR，维护者审查合并后自动发版。此外每周会用合成视频跑一轮基准，由 Agent 找出最弱的一项自动提出改进（RSI 自我改进闭环）。完整流程见 [Agent 工作流说明](docs/agent-workflow.md)。
 
 ## Star History
 

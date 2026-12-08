@@ -1,0 +1,90 @@
+{
+  "score": 0.9828,
+  "scenarios": [
+    {
+      "id": "native-natural",
+      "passed": true,
+      "score": 0.9952,
+      "metrics": {
+        "geometry": 1.0,
+        "subtitle_integrity": 0.9959,
+        "subtitle_sharpness": 0.9897
+      }
+    },
+    {
+      "id": "native-fixed-crop",
+      "passed": true,
+      "score": 0.9705,
+      "metrics": {
+        "geometry": 1.0,
+        "subtitle_integrity": 0.9364,
+        "subtitle_sharpness": 0.9751
+      }
+    },
+    {
+      "id": "native-fixed-pad",
+      "passed": true,
+      "score": 0.9028,
+      "metrics": {
+        "geometry": 1.0,
+        "subtitle_integrity": 0.816,
+        "subtitle_sharpness": 0.8924
+      }
+    },
+    {
+      "id": "native-portrait",
+      "passed": true,
+      "score": 0.9815,
+      "metrics": {
+        "geometry": 1.0,
+        "subtitle_integrity": 0.96,
+        "subtitle_sharpness": 0.9844
+      }
+    },
+    {
+      "id": "native-seven-frames",
+      "passed": true,
+      "score": 0.9952,
+      "metrics": {
+        "geometry": 1.0,
+        "subtitle_integrity": 0.9959,
+        "subtitle_sharpness": 0.9897
+      }
+    },
+    {
+      "id": "native-static-cover-aborts",
+      "passed": true,
+      "score": 1.0,
+      "metrics": {
+        "expected_failure": 1.0
+      }
+    },
+    {
+      "id": "script-default",
+      "passed": true,
+      "score": 1.0,
+      "metrics": {
+        "geometry": 1.0,
+        "text_inside_frame": 1.0
+      }
+    },
+    {
+      "id": "script-natural",
+      "passed": true,
+      "score": 1.0,
+      "metrics": {
+        "geometry": 1.0,
+        "text_inside_frame": 1.0
+      }
+    },
+    {
+      "id": "script-six-line",
+      "passed": true,
+      "score": 1.0,
+      "metrics": {
+        "geometry": 1.0,
+        "text_inside_frame": 1.0
+      }
+    }
+  ]
+}

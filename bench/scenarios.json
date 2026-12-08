@@ -1,0 +1,92 @@
+{
+  "_comment": "RSI 基准场景。Agent 不得修改本目录；改场景或基线需维护者手动提交。",
+  "fixtures": {
+    "landscape": {"width": 640, "height": 360, "segments": 7, "seconds_per_segment": 2.0, "static": false},
+    "portrait": {"width": 360, "height": 640, "segments": 6, "seconds_per_segment": 2.0, "static": false},
+    "clean": {"width": 640, "height": 360, "segments": 7, "seconds_per_segment": 2.0, "static": false, "subtitles": false},
+    "static_cover": {"width": 640, "height": 360, "segments": 6, "seconds_per_segment": 2.0, "static": true}
+  },
+  "scenarios": [
+    {
+      "id": "native-natural",
+      "fixture": "landscape",
+      "command": "render",
+      "times": [1.0, 3.0, 5.0, 7.0, 9.0],
+      "args": ["--band-top", "0.78", "--band-bottom", "0.96"],
+      "expect": "success",
+      "geometry": {"layout": "natural"}
+    },
+    {
+      "id": "native-fixed-crop",
+      "fixture": "landscape",
+      "command": "render",
+      "times": [1.0, 3.0, 5.0, 7.0, 9.0],
+      "args": ["--band-top", "0.78", "--band-bottom", "0.96", "--aspect", "3:4", "--width", "720"],
+      "expect": "success",
+      "geometry": {"layout": "fixed", "aspect": [3, 4], "width": 720}
+    },
+    {
+      "id": "native-fixed-pad",
+      "fixture": "landscape",
+      "command": "render",
+      "times": [1.0, 3.0, 5.0, 7.0, 9.0],
+      "args": ["--band-top", "0.78", "--band-bottom", "0.96", "--aspect", "3:4", "--width", "720", "--fit", "pad"],
+      "expect": "success",
+      "geometry": {"layout": "fixed", "aspect": [3, 4], "width": 720}
+    },
+    {
+      "id": "native-portrait",
+      "fixture": "portrait",
+      "command": "render",
+      "times": [1.0, 3.0, 5.0, 7.0, 9.0],
+      "args": ["--band-top", "0.78", "--band-bottom", "0.96"],
+      "expect": "success",
+      "geometry": {"layout": "natural"}
+    },
+    {
+      "id": "native-seven-frames",
+      "fixture": "landscape",
+      "command": "render",
+      "times": [1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0],
+      "args": ["--band-top", "0.78", "--band-bottom", "0.96"],
+      "expect": "success",
+      "geometry": {"layout": "natural"}
+    },
+    {
+      "id": "native-static-cover-aborts",
+      "fixture": "static_cover",
+      "command": "render",
+      "times": [1.0, 3.0, 5.0, 7.0, 9.0],
+      "args": ["--band-top", "0.78", "--band-bottom", "0.96"],
+      "expect": "failure",
+      "expect_stderr": "重复|相同"
+    },
+    {
+      "id": "script-default",
+      "fixture": "clean",
+      "command": "render-script",
+      "times": [1.0, 3.0, 5.0, 7.0, 9.0],
+      "args": ["--width", "720"],
+      "expect": "success",
+      "geometry": {"layout": "fixed", "aspect": [3, 4], "width": 720}
+    },
+    {
+      "id": "script-natural",
+      "fixture": "clean",
+      "command": "render-script",
+      "times": [1.0, 3.0, 5.0, 7.0, 9.0],
+      "args": ["--layout", "natural", "--frame-bottom", "0.75"],
+      "expect": "success",
+      "geometry": {"layout": "natural"}
+    },
+    {
+      "id": "script-six-line",
+      "fixture": "clean",
+      "command": "render-script",
+      "times": [1.0, 3.0, 5.0, 7.0, 9.0, 11.0],
+      "args": ["--six-line-card", "--width", "720"],
+      "expect": "success",
+      "geometry": {"layout": "fixed", "aspect": [3, 4], "width": 720}
+    }
+  ]
+}
