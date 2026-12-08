@@ -85,7 +85,7 @@ python scripts/rsi_bench.py --check
 - `rsi_propose.py` 拒绝实现步骤里涉及基线、阈值、`--allow-duplicate-frames` / `--duplicate-ratio`、跳过检查的提案；
 - 提案必须指向 scorecard 里真实存在且得分 < 0.98 的指标，同一指标已有未关闭提案时不重复登记，未关闭提案达到上限（默认 2）就停；
 - 默认分支的基准相对基线退步时，本轮只报警、不提新改进；
-- CI 的 `rsi-bench` 任务对每个 PR 跑基准，任何场景退步超过容差（0.03）都会失败；
+- CI 的 `rsi-bench` 任务对每个 PR 跑基准，任何场景得分退步超过 0.03、或任一指标退步超过 0.05 都会失败；
 - 基线只能由定时任务以 PR 形式抬高，或由维护者手动更新，合并都需要人工审批；
 - 维护者用 `triage:rejected` 或 `agent:skip` 拒绝过的提案，即使 issue 已关闭，同一场景 + 指标也不会再被自动提出。
 

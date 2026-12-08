@@ -41,6 +41,16 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(BENCH.compare(card(record("a", 0.94)), baseline), [])
         self.assertEqual(len(BENCH.compare(card(record("a", 0.90)), baseline)), 1)
 
+    def test_single_metric_drop_is_regression_even_if_average_holds(self):
+        baseline = {"scenarios": [record("a", 1.0, geometry=1.0, subtitle_integrity=1.0, subtitle_sharpness=1.0)]}
+        # 均值只降 0.027，低于场景容差 0.03；但 subtitle_integrity 降了 0.08。
+        current = card(record("a", 0.973, geometry=1.0, subtitle_integrity=0.92, subtitle_sharpness=1.0))
+        problems = BENCH.compare(current, baseline)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("a.subtitle_integrity", problems[0])
+        small = card(record("a", 0.99, geometry=1.0, subtitle_integrity=0.97, subtitle_sharpness=1.0))
+        self.assertEqual(BENCH.compare(small, baseline), [])
+
     def test_pass_to_fail_is_regression_even_without_score(self):
         baseline = {"scenarios": [record("a", 0.0)]}
         problems = BENCH.compare(card(record("a", 0.0, passed=False)), baseline)

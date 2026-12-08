@@ -50,6 +50,8 @@ SCRIPT_LINES = [
 ]
 # 每个场景得分低于基线超过这个值就算退步；吸收不同 FFmpeg / x264 版本带来的抖动。
 TOLERANCE = 0.03
+# 单个指标比基线低超过这个值也算退步：场景得分是指标均值，只看均值会把单项明显下降稀释掉。
+METRIC_TOLERANCE = 0.05
 
 
 # ---------------------------------------------------------------- 合成素材
@@ -391,8 +393,11 @@ def summarize(records):
     }
 
 
-def compare(current, baseline, tolerance=TOLERANCE, require_all=True):
-    """返回退步列表；空列表表示没有退步。require_all=False 时不追究没跑的场景（配合 --only）。"""
+def compare(current, baseline, tolerance=TOLERANCE, require_all=True, metric_tolerance=METRIC_TOLERANCE):
+    """返回退步列表；空列表表示没有退步。require_all=False 时不追究没跑的场景（配合 --only）。
+
+    既比较场景得分（容差 tolerance），也逐个比较指标（容差 metric_tolerance）。
+    """
     regressions = []
     previous = {r["id"]: r for r in baseline.get("scenarios", [])}
     for record in current["scenarios"]:
@@ -401,8 +406,13 @@ def compare(current, baseline, tolerance=TOLERANCE, require_all=True):
             continue
         if old.get("passed") and not record["passed"]:
             regressions.append(f"{record['id']}: 原来通过，现在失败（{'; '.join(record['notes']) or '无详情'}）")
-        elif record["score"] < old.get("score", 0) - tolerance:
+            continue
+        if record["score"] < old.get("score", 0) - tolerance:
             regressions.append(f"{record['id']}: 得分 {old['score']:.3f} → {record['score']:.3f}")
+        for metric, before in (old.get("metrics") or {}).items():
+            after = record["metrics"].get(metric)
+            if after is not None and after < before - metric_tolerance:
+                regressions.append(f"{record['id']}.{metric}: {before:.3f} → {after:.3f}")
     missing = set(previous) - {r["id"] for r in current["scenarios"]} if require_all else set()
     for name in sorted(missing):
         regressions.append(f"{name}: 基线里有，这次没有运行")
