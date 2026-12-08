@@ -114,6 +114,10 @@ class MetricTests(unittest.TestCase):
         ImageDraw.Draw(image).rectangle([0, 10, 50, 20], fill=(255, 255, 255))
         self.assertTrue(BENCH.touches_side(image))
 
+    def test_reference_uses_renderer_jpeg_quality(self):
+        renderer = (ROOT / "skills/native-subtitle-quote-image/scripts/native_subtitle_stitch.py").read_text(encoding="utf-8")
+        self.assertIn(f"canvas.save(out_path, quality={BENCH.OUTPUT_JPEG_QUALITY}, subsampling=0)", renderer)
+
     def test_fixed_geometry_checks_ratio_and_width(self):
         truth = {"width": 640, "height": 360}
         spec = {"layout": "fixed", "aspect": [3, 4], "width": 720}

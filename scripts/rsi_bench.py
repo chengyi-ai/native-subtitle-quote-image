@@ -12,6 +12,7 @@
 """
 
 import argparse
+import io
 import json
 import re
 import shutil
@@ -50,6 +51,8 @@ SCRIPT_LINES = [
 ]
 # 每个场景得分低于基线超过这个值就算退步；吸收不同 FFmpeg / x264 版本带来的抖动。
 TOLERANCE = 0.03
+# 与 native_subtitle_stitch.py 保存成品时的 JPEG 质量一致。
+OUTPUT_JPEG_QUALITY = 93
 # 退步用专门的退出码，和脚本崩溃（缺 ffmpeg、缺字体等，退出码 1）区分开。
 EXIT_REGRESSED = 3
 # 单个指标比基线低超过这个值也算退步：场景得分是指标均值，只看均值会把单项明显下降稀释掉。
@@ -233,7 +236,7 @@ def subtitle_runs(image, min_pixels=3, max_gap=3):
 
 
 def ideal_area(truth, segment, scale):
-    """源帧字幕区按同样缩放、用 LANCZOS 理想重采样后的图像。
+    """源帧字幕区按同样缩放、用 LANCZOS 理想重采样并按输出格式编码后的图像。
 
     缩小本身会让细笔画变暗、变软；以理想缩放为参照，只惩罚超出必要的损失（裁切、多次重采样、过度压缩）。
     """
@@ -244,7 +247,13 @@ def ideal_area(truth, segment, scale):
     if abs(scale - 1.0) > 1e-3:
         size = (max(1, round(area.width * scale)), max(1, round(area.height * scale)))
         area = area.resize(size, Image.Resampling.LANCZOS)
-    return area
+    # 渲染器以 JPEG（quality=93, subsampling=0）输出；参照也走同样的编码，
+    # 否则 JPEG 在文字边缘的振铃会被算成“渲染缺陷”，让放大场景长期偏低分。
+    buffer = io.BytesIO()
+    area.save(buffer, "JPEG", quality=OUTPUT_JPEG_QUALITY, subsampling=0)
+    buffer.seek(0)
+    with Image.open(buffer) as encoded:
+        return encoded.convert("RGB")
 
 
 def text_crop(image, run):
