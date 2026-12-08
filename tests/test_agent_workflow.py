@@ -265,7 +265,6 @@ class WorkflowIsolationTests(unittest.TestCase):
         self.assertNotIn("python", script)
         self.assertIn("git apply", script)
 
-
     def test_implement_report_covers_cancelled_runs(self):
         report = workflow_jobs(".github/workflows/agent-implement.yml")["report"]
         self.assertIn("always()", report)
