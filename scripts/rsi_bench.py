@@ -436,6 +436,9 @@ def ratchet(card, baseline, tolerance=TOLERANCE):
                 continue
             entry = {key: old[key] for key in ("id", "passed", "score", "metrics") if key in old}
         elif old:
+            # 场景整体变好时，单项指标仍逐项取较高值，免得把略微变差的单项写低（每周压一点）。
+            before = old.get("metrics") or {}
+            entry["metrics"] = {k: max(v, before.get(k, v)) for k, v in record["metrics"].items()}
             raised.append(f"{record['id']}: {old.get('score', 0):.3f} → {record['score']:.3f}")
         else:
             raised.append(f"{record['id']}: 新增场景 {record['score']:.3f}")

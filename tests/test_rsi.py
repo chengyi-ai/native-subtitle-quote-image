@@ -79,6 +79,16 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(len(changes), 1)
         self.assertIn("新增场景", changes[0])
 
+    def test_ratchet_never_lowers_a_single_metric(self):
+        baseline = {"scenarios": [record("a", 0.90, geometry=0.9, subtitle_integrity=1.0, subtitle_sharpness=0.80)]}
+        current = card(record("a", 0.957, geometry=1.0, subtitle_integrity=1.0, subtitle_sharpness=0.77, extra=1.0))
+        updated, raised = BENCH.ratchet(current, baseline)
+        metrics = updated["scenarios"][0]["metrics"]
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(metrics["geometry"], 1.0)
+        self.assertEqual(metrics["subtitle_sharpness"], 0.80)
+        self.assertEqual(metrics["extra"], 1.0)
+
     def test_ratchet_ignores_noise_within_tolerance(self):
         baseline = {"scenarios": [record("a", 0.90)]}
         _, raised = BENCH.ratchet(card(record("a", 0.92)), baseline)
