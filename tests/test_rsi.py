@@ -195,6 +195,23 @@ class ProposeTests(unittest.TestCase):
         closed = [dict(history[0], state="CLOSED")]
         self.assertIsNone(PROPOSE.validate(proposal(), SCORECARD, closed)[1])
 
+    def test_rejected_proposal_is_not_raised_again_even_when_closed(self):
+        tag = PROPOSE.marker("pad", "subtitle_sharpness")
+        for label in ("triage:rejected", "agent:skip"):
+            with self.subTest(label=label):
+                history = [{"number": 9, "state": "CLOSED", "body": tag, "labels": [{"name": label}]}]
+                _, error = PROPOSE.validate(proposal(), SCORECARD, history)
+                self.assertIn("已被维护者拒绝", error)
+        other = [{"number": 9, "state": "CLOSED", "body": PROPOSE.marker("pad", "subtitle_integrity"),
+                  "labels": [{"name": "triage:rejected"}]}]
+        self.assertIsNone(PROPOSE.validate(proposal(), SCORECARD, other)[1])
+
+    def test_open_cap_is_checked_again_when_registering(self):
+        history = [{"number": n, "state": "OPEN", "body": "", "labels": []} for n in (1, 2)]
+        _, error = PROPOSE.validate(proposal(), SCORECARD, history, max_open=2)
+        self.assertIn("上限 2", error)
+        self.assertIsNone(PROPOSE.validate(proposal(), SCORECARD, history, max_open=3)[1])
+
     def test_skip_and_bad_title(self):
         self.assertIn("不提案", PROPOSE.validate({"action": "skip", "skip_reason": "都很好"}, SCORECARD, [])[1])
         self.assertIn("title", PROPOSE.validate(proposal(title="改进字幕"), SCORECARD, [])[1])

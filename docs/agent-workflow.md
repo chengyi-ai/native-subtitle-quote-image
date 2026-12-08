@@ -86,7 +86,10 @@ python scripts/rsi_bench.py --check
 - 提案必须指向 scorecard 里真实存在且得分 < 0.98 的指标，同一指标已有未关闭提案时不重复登记，未关闭提案达到上限（默认 2）就停；
 - 默认分支的基准相对基线退步时，本轮只报警、不提新改进；
 - CI 的 `rsi-bench` 任务对每个 PR 跑基准，任何场景退步超过容差（0.03）都会失败；
-- 基线只能由定时任务以 PR 形式抬高，或由维护者手动更新，合并都需要人工审批。
+- 基线只能由定时任务以 PR 形式抬高，或由维护者手动更新，合并都需要人工审批；
+- 维护者用 `triage:rejected` 或 `agent:skip` 拒绝过的提案，即使 issue 已关闭，同一场景 + 指标也不会再被自动提出。
+
+「抬高基线」PR 由 Agent RSI 工作流推送。配置了 `AGENT_GITHUB_TOKEN` 时它会正常触发 Validate；只用默认 `GITHUB_TOKEN` 时，GitHub 不会为它触发其他工作流，`rsi-bench` 等必需检查不会运行，需要在 Actions → Validate 里对 `rsi/raise-baseline` 分支手动 Run workflow 后才能合并（工作流日志里也会给出提示）。用默认 token 建 PR 还需要打开「一次性配置」第 2 步的开关。
 
 新增场景或调整指标属于维护者的工作：改完 `bench/scenarios.json` 或 `scripts/rsi_bench.py` 后运行 `python scripts/rsi_bench.py --write-baseline` 重写基线，同一个 PR 提交。
 

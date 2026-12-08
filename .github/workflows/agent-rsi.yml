@@ -75,11 +75,15 @@ jobs:
         # 基线只升不降：合并进来的改进被固化，之后的 PR 不能再退回去。
         env:
           PUSH_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN || github.token }}
+          USING_FALLBACK_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN == '' }}
           BASE_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
         run: |
           if git diff --quiet -- bench/baseline.json; then
             echo "基线不变"
             exit 0
+          fi
+          if [ "$USING_FALLBACK_TOKEN" = "true" ]; then
+            echo "::notice::未配置 AGENT_GITHUB_TOKEN：用默认 token 开的基线 PR 不会触发 Validate（含 rsi-bench），分支保护要求必需检查时需要手动运行 Validate，见 docs/agent-workflow.md"
           fi
           branch=rsi/raise-baseline
           git config user.name "github-actions[bot]"

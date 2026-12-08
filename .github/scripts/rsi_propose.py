@@ -28,6 +28,8 @@ LABEL = "source:rsi"
 # 所有指标都达到这个分数，就认为没有值得自动改进的点，连 Agent 都不用跑。
 GOOD_ENOUGH = 0.98
 DEFAULT_MAX_OPEN = 2
+# 维护者用这些标签拒绝过的提案，同一场景 + 指标不再自动提出，无论 issue 是否已关闭。
+REJECTED_LABELS = {"triage:rejected", "agent:skip"}
 SIZES = {"S", "M"}
 RISKS = {"low", "medium", "high"}
 TITLE_PREFIX = re.compile(r"^(fix|feat|docs|test):\s*\S")
@@ -59,6 +61,10 @@ def open_proposals(history):
     return [item for item in history if item.get("state", "").upper() == "OPEN"]
 
 
+def label_names(item):
+    return {label.get("name") if isinstance(label, dict) else str(label) for label in item.get("labels") or []}
+
+
 def status(card, history, max_open=DEFAULT_MAX_OPEN):
     open_count = len(open_proposals(history))
     if open_count >= max_open:
@@ -70,7 +76,7 @@ def status(card, history, max_open=DEFAULT_MAX_OPEN):
     return {"run": True, "reason": "存在可改进的指标"}
 
 
-def validate(proposal, card, history):
+def validate(proposal, card, history, max_open=DEFAULT_MAX_OPEN):
     """返回 (规范化后的提案, 错误)；有错误时不建 issue。"""
     if proposal.get("action") == "skip":
         return None, f"Agent 选择不提案：{proposal.get('skip_reason') or '未说明原因'}"
@@ -107,9 +113,18 @@ def validate(proposal, card, history):
         return None, f"实现步骤涉及基准、基线或跳过检查，拒绝登记：{FORBIDDEN.search(hit).group(0)}"
 
     tag = marker(scenario, metric)
-    for item in open_proposals(history):
-        if tag in (item.get("body") or ""):
+    for item in history:
+        if tag not in (item.get("body") or ""):
+            continue
+        if REJECTED_LABELS & label_names(item):
+            return None, f"#{item['number']} 已被维护者拒绝（{scenario}.{metric}），不再自动提出"
+        if item.get("state", "").upper() == "OPEN":
             return None, f"#{item['number']} 已在处理 {scenario}.{metric}"
+
+    # 登记前再查一次上限：Agent 运行期间可能有人新建或重开了 RSI 提案。
+    open_count = len(open_proposals(history))
+    if open_count >= max_open:
+        return None, f"已有 {open_count} 个未关闭的 RSI 提案（上限 {max_open}）"
 
     return {
         "scenario": scenario,
@@ -216,7 +231,7 @@ def main(argv=None):
         error = None if proposal is not None else "Agent 没有写出 .agent-out/rsi.json"
     item = None
     if proposal is not None:
-        item, error = validate(proposal, card, history)
+        item, error = validate(proposal, card, history, args.max_open)
     if error:
         print(f"::notice::未登记 RSI 提案：{error}")
         write_output(created="false")
