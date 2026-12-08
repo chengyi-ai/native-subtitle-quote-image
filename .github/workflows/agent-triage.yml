@@ -18,7 +18,7 @@ on:
         required: true
         type: number
       source:
-        description: 由维护者控制的入口（social / community）登记时传入
+        description: 由维护者控制的入口（social / community）或 RSI 闭环（rsi）登记时传入
         required: false
         type: string
         default: github

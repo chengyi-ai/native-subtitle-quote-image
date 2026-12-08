@@ -10,6 +10,7 @@
   - `scripts/check_environment.py`、`scripts/check_update.py`：环境与版本检查。
   - `VERSION`：Skill 版本。
 - `scripts/validate_repo.py`：打包不变量检查；`scripts/bump_version.py`：发版改版本号。
+- `scripts/rsi_bench.py` + `bench/`：RSI 自我改进闭环的基准（合成视频场景、指标、基线），见 `docs/agent-workflow.md`。
 - `tests/`：`unittest` 测试。
 - `README.md` / `README_EN.md` / `README_KO.md`：三语 README，内容需保持同步。
 - `.github/`：CI 与 Agent 工作流，见 `docs/agent-workflow.md`。
@@ -29,6 +30,9 @@
   python scripts/validate_repo.py
   python -m unittest discover -s tests
   ```
+
+- 动到渲染逻辑时再跑 `python scripts/rsi_bench.py --check`，确认没有场景退步（CI 的 `rsi-bench` 也会检查）。
+- 不要为了让基准通过去改 `bench/` 或 `scripts/rsi_bench.py`；调整基准本身需单独说明理由，并用 `--write-baseline` 重写基线。
 
 - 行为改动配测试；用户可见变化同步 `SKILL.md` 与三语 README。
 - 版本号只在发版时由 `scripts/bump_version.py` 修改，功能 PR 不要动。

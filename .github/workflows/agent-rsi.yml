@@ -1,0 +1,187 @@
+name: Agent RSI
+
+# 自我改进闭环：定时测量 → 抬高基线 → Agent 诊断最弱点并提案 → 交给 Agent Triage / Implement。
+# 合并仍然只由维护者决定；Agent 不能修改基准和基线（见 docs/agent-workflow.md）。
+on:
+  schedule:
+    # 每周一 02:17 UTC（北京时间 10:17）
+    - cron: "17 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      propose:
+        description: 测量后是否让 Agent 提一个改进点
+        type: boolean
+        default: true
+      max_open:
+        description: 未关闭的 RSI 提案达到这个数就不再提新的
+        type: number
+        default: 2
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-rsi
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      regressed: ${{ steps.bench.outputs.regressed }}
+    env:
+      GH_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN || github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r skills/native-subtitle-quote-image/requirements.txt
+
+      - id: bench
+        name: Measure
+        run: |
+          if python scripts/rsi_bench.py --check --ratchet; then
+            echo "regressed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "regressed=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::默认分支上的 RSI 基准相对基线退步，本轮不提新改进，详见报告"
+          fi
+          cat .bench/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsi-bench
+          path: |
+            .bench/scorecard.json
+            .bench/report.md
+            .bench/out/**/*.jpg
+          retention-days: 30
+
+      - name: Open baseline PR when scores improved
+        # 基线只升不降：合并进来的改进被固化，之后的 PR 不能再退回去。
+        env:
+          PUSH_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN || github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          if git diff --quiet -- bench/baseline.json; then
+            echo "基线不变"
+            exit 0
+          fi
+          branch=rsi/raise-baseline
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add bench/baseline.json
+          git commit -q -m "ci: 抬高 RSI 基准基线"
+          git push -q --force "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
+          {
+            echo "定时 RSI 基准发现以下场景的得分明显高于基线，把基线抬高到当前水平，之后的 PR 不能再退回去。"
+            echo
+            cat .bench/report.md
+            echo
+            echo "_由 Agent RSI 工作流自动生成，只改 \`bench/baseline.json\`。_"
+          } > .bench/pr-body.md
+          pr="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // ""')"
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --body-file .bench/pr-body.md
+          else
+            gh pr create --base "$BASE_BRANCH" --head "$branch" --title "ci: 抬高 RSI 基准基线" \
+              --body-file .bench/pr-body.md --label release:skip
+          fi
+
+  propose:
+    needs: bench
+    if: >-
+      needs.bench.outputs.regressed != 'true' &&
+      (github.event_name == 'schedule' || inputs.propose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+      id-token: write
+    outputs:
+      created: ${{ steps.open.outputs.created }}
+      issue_number: ${{ steps.open.outputs.issue_number }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      HAS_CREDENTIALS: ${{ secrets.ANTHROPIC_API_KEY != '' || secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rsi-bench
+          path: .agent-in
+
+      - id: status
+        name: Decide whether to propose
+        run: |
+          mkdir -p .agent-out
+          gh issue list --label source:rsi --state all --limit 50 \
+            --json number,title,state,labels,body > .agent-in/rsi-history.json
+          if [ "$HAS_CREDENTIALS" != "true" ]; then
+            echo "::notice::未配置 ANTHROPIC_API_KEY 或 CLAUDE_CODE_OAUTH_TOKEN，只测量不提案。配置方法见 docs/agent-workflow.md"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python .github/scripts/rsi_propose.py status --max-open "${{ inputs.max_open || 2 }}"
+
+      - name: Diagnose and propose
+        if: steps.status.outputs.run == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: |
+            阅读 .github/agent/rsi.md 并严格按其执行。
+            本轮基准结果在 .agent-in/scorecard.json 与 .agent-in/report.md。
+          claude_args: >-
+            --allowedTools "Read,Glob,Grep,Write"
+            --max-turns 40
+            ${{ vars.AGENT_MODEL != '' && format('--model {0}', vars.AGENT_MODEL) || '' }}
+
+      - id: open
+        name: Validate proposal and open issue
+        if: steps.status.outputs.run == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          python .github/scripts/rsi_propose.py open \
+            --max-open "${{ inputs.max_open || 2 }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+  triage:
+    needs: propose
+    if: needs.propose.outputs.created == 'true'
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      actions: write
+      id-token: write
+    uses: ./.github/workflows/agent-triage.yml
+    with:
+      issue_number: ${{ fromJSON(needs.propose.outputs.issue_number) }}
+      source: rsi
+    secrets: inherit

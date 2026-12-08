@@ -44,3 +44,28 @@ jobs:
           python skills/native-subtitle-quote-image/scripts/native_subtitle_stitch.py --help
           python skills/native-subtitle-quote-image/scripts/native_subtitle_stitch.py sample --help
           python skills/native-subtitle-quote-image/scripts/native_subtitle_stitch.py render-script --help
+
+  rsi-bench:
+    # RSI 基准：用合成视频渲染全部场景，与 bench/baseline.json 比较，任何场景退步都会失败。
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r skills/native-subtitle-quote-image/requirements.txt
+
+      - name: Run benchmark
+        run: |
+          status=0
+          python scripts/rsi_bench.py --check || status=$?
+          cat .bench/report.md >> "$GITHUB_STEP_SUMMARY"
+          exit $status
