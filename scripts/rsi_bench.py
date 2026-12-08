@@ -50,6 +50,8 @@ SCRIPT_LINES = [
 ]
 # 每个场景得分低于基线超过这个值就算退步；吸收不同 FFmpeg / x264 版本带来的抖动。
 TOLERANCE = 0.03
+# 退步用专门的退出码，和脚本崩溃（缺 ffmpeg、缺字体等，退出码 1）区分开。
+EXIT_REGRESSED = 3
 # 单个指标比基线低超过这个值也算退步：场景得分是指标均值，只看均值会把单项明显下降稀释掉。
 METRIC_TOLERANCE = 0.05
 
@@ -70,15 +72,15 @@ def find_ffmpeg():
 
 
 def subtitle_font(size):
-    for name in ("DejaVuSans-Bold.ttf", "DejaVuSans.ttf"):
-        try:
-            return ImageFont.truetype(name, size)
-        except OSError:
-            continue
+    """合成字幕固定用 DejaVu Sans Bold。字体一换，字形和宽度都变，所有字幕指标随之漂移，
+    所以找不到时直接报错，而不是静默退回 Pillow 默认字体。"""
     try:
-        return ImageFont.load_default(size=size)
-    except TypeError:  # Pillow < 10.1
-        return ImageFont.load_default()
+        return ImageFont.truetype("DejaVuSans-Bold.ttf", size)
+    except OSError:
+        raise SystemExit(
+            "找不到 DejaVuSans-Bold.ttf：RSI 基准依赖它保证分数可比。"
+            "请安装 fonts-dejavu-core（Debian/Ubuntu）或 dejavu-sans-fonts。"
+        ) from None
 
 
 def segment_frame(spec, segment, frame_index):
@@ -475,7 +477,7 @@ def main(argv=None):
     parser.add_argument("--scenarios", default=str(SCENARIOS))
     parser.add_argument("--work-dir", default=str(ROOT / ".bench"), help="合成视频与渲染输出目录（不提交）")
     parser.add_argument("--only", action="append", help="只跑指定场景 id，可重复")
-    parser.add_argument("--check", nargs="?", const=str(BASELINE), help="与基线比较，退步时退出码为 1")
+    parser.add_argument("--check", nargs="?", const=str(BASELINE), help=f"与基线比较，退步时退出码为 {EXIT_REGRESSED}（其他非零退出码表示脚本本身出错）")
     parser.add_argument("--write-baseline", nargs="?", const=str(BASELINE), help="把本次结果写成新基线（维护者手动执行）")
     parser.add_argument("--ratchet", nargs="?", const=str(BASELINE), help="只把明显变好的场景写进基线（只升不降），供定时任务开 PR")
     parser.add_argument("--tolerance", type=float, default=TOLERANCE)
@@ -537,7 +539,7 @@ def main(argv=None):
         print("\n与基线相比出现退步：")
         for item in regressions:
             print(f"  - {item}")
-        return 1
+        return EXIT_REGRESSED
     return 0
 
 

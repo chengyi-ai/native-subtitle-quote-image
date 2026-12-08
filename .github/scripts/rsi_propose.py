@@ -78,6 +78,9 @@ def status(card, history, max_open=DEFAULT_MAX_OPEN):
 
 def validate(proposal, card, history, max_open=DEFAULT_MAX_OPEN):
     """返回 (规范化后的提案, 错误)；有错误时不建 issue。"""
+    # rsi.json 由 Agent 写出，是不可信输入：结构不对就走“未登记”，不能让脚本崩溃。
+    if not isinstance(proposal, dict):
+        return None, "rsi.json 顶层必须是对象"
     if proposal.get("action") == "skip":
         return None, f"Agent 选择不提案：{proposal.get('skip_reason') or '未说明原因'}"
     if proposal.get("action") != "propose":
@@ -85,6 +88,8 @@ def validate(proposal, card, history, max_open=DEFAULT_MAX_OPEN):
 
     scenarios = {r["id"]: r for r in card.get("scenarios", [])}
     scenario, metric = proposal.get("scenario"), proposal.get("metric")
+    if not isinstance(scenario, str) or not isinstance(metric, str):
+        return None, "scenario 和 metric 必须是字符串"
     record = scenarios.get(scenario)
     if not record:
         return None, f"scorecard 中没有场景 {scenario!r}"

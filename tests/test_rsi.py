@@ -122,6 +122,17 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(BENCH.score_geometry(Image.new("RGB", (640, 900)), {"layout": "natural"}, truth), 1.0)
 
 
+class ExitCodeTests(unittest.TestCase):
+    def test_missing_font_fails_loudly(self):
+        with mock.patch.object(BENCH.ImageFont, "truetype", side_effect=OSError), \
+                self.assertRaises(SystemExit) as caught:
+            BENCH.subtitle_font(20)
+        self.assertIn("DejaVuSans-Bold.ttf", str(caught.exception))
+
+    def test_regression_exit_code_differs_from_crash(self):
+        self.assertNotIn(BENCH.EXIT_REGRESSED, (0, 1, 2))
+
+
 class EndToEndTests(unittest.TestCase):
     """跑真实渲染器：好参数满分，切掉半截字幕的参数必须被指标抓住。"""
 
@@ -234,6 +245,13 @@ class ProposeTests(unittest.TestCase):
         _, error = PROPOSE.validate(proposal(), SCORECARD, history, max_open=2)
         self.assertIn("上限 2", error)
         self.assertIsNone(PROPOSE.validate(proposal(), SCORECARD, history, max_open=3)[1])
+
+    def test_malformed_proposal_is_rejected_without_crashing(self):
+        for bad in ([], "propose", proposal(scenario={}), proposal(metric=["a"]), proposal(scenario=None)):
+            with self.subTest(bad=bad):
+                item, error = PROPOSE.validate(bad, SCORECARD, [])
+                self.assertIsNone(item)
+                self.assertTrue(error)
 
     def test_skip_and_bad_title(self):
         self.assertIn("不提案", PROPOSE.validate({"action": "skip", "skip_reason": "都很好"}, SCORECARD, [])[1])

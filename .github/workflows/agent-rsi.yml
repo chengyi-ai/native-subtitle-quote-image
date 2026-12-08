@@ -54,12 +54,19 @@ jobs:
       - id: bench
         name: Measure
         run: |
-          if python scripts/rsi_bench.py --check --ratchet; then
-            echo "regressed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "regressed=true" >> "$GITHUB_OUTPUT"
-            echo "::warning::默认分支上的 RSI 基准相对基线退步，本轮不提新改进，详见报告"
-          fi
+          status=0
+          python scripts/rsi_bench.py --check --ratchet || status=$?
+          case "$status" in
+            0) echo "regressed=false" >> "$GITHUB_OUTPUT" ;;
+            3)
+              echo "regressed=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::默认分支上的 RSI 基准相对基线退步，本轮不提新改进，详见报告"
+              ;;
+            *)
+              echo "::error::RSI 基准脚本自身出错（退出码 $status），不是退步，见上方日志"
+              exit "$status"
+              ;;
+          esac
           cat .bench/report.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
@@ -109,7 +116,8 @@ jobs:
 
   propose:
     # Agent 在这个 job 里只产出一个 rsi.json。它读的 issue 历史可被他人编辑，可能含提示注入，
-    # 所以这个 job 不执行任何仓库脚本、没有 issue 写权限；校验和建 issue 放到下面全新的 register job。
+    # 所以 Agent 运行之后，这个 job 不再执行任何仓库脚本（只在它之前跑一次受信任的 status 判断），
+    # 也没有 issue 写权限；校验和建 issue 放到下面全新的 register job。
     needs: bench
     if: >-
       needs.bench.outputs.regressed != 'true' &&

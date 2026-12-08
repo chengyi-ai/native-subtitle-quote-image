@@ -67,5 +67,5 @@ jobs:
         run: |
           status=0
           python scripts/rsi_bench.py --check || status=$?
-          cat .bench/report.md >> "$GITHUB_STEP_SUMMARY"
+          [ -f .bench/report.md ] && cat .bench/report.md >> "$GITHUB_STEP_SUMMARY"
           exit $status
