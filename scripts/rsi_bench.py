@@ -416,8 +416,11 @@ def ratchet(card, baseline, tolerance=TOLERANCE):
     for record in card["scenarios"]:
         entry = {"id": record["id"], "passed": record["passed"], "score": record["score"], "metrics": record["metrics"]}
         old = previous.get(record["id"])
-        improved = record["passed"] and record["score"] > old.get("score", 0) + tolerance if old else True
+        # 新场景也必须通过才写进基线，否则“一直失败”会被固化成不算退步。
+        improved = record["passed"] and (old is None or record["score"] > old.get("score", 0) + tolerance)
         if not improved:
+            if not old:
+                continue
             entry = {key: old[key] for key in ("id", "passed", "score", "metrics") if key in old}
         elif old:
             raised.append(f"{record['id']}: {old.get('score', 0):.3f} → {record['score']:.3f}")

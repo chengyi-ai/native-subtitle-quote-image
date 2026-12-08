@@ -81,6 +81,7 @@ python scripts/rsi_bench.py --check
 自我改进最大的风险是 Agent 学会改分数而不是改产出，所以：
 
 - `bench/`（场景与基线）和 `scripts/rsi_bench.py` 被 `open_agent_pr.sh` 列为禁止修改，Agent 改了 PR 会直接中止；
+- 提案 Agent 所在的 job 只能读 issue、不执行仓库脚本；校验和建 issue 在另一个全新的 job 里完成，只经 artifact 接收 `rsi.json`，也不注入 Anthropic 密钥，Agent 即使被 issue 历史里的提示注入也碰不到密钥和写权限；
 - `rsi_propose.py` 拒绝实现步骤里涉及基线、阈值、`--allow-duplicate-frames` / `--duplicate-ratio`、跳过检查的提案；
 - 提案必须指向 scorecard 里真实存在且得分 < 0.98 的指标，同一指标已有未关闭提案时不重复登记，未关闭提案达到上限（默认 2）就停；
 - 默认分支的基准相对基线退步时，本轮只报警、不提新改进；

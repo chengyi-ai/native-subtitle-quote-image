@@ -104,6 +104,8 @@ jobs:
           fi
 
   propose:
+    # Agent 在这个 job 里只产出一个 rsi.json。它读的 issue 历史可被他人编辑，可能含提示注入，
+    # 所以这个 job 不执行任何仓库脚本、没有 issue 写权限；校验和建 issue 放到下面全新的 register job。
     needs: bench
     if: >-
       needs.bench.outputs.regressed != 'true' &&
@@ -112,11 +114,10 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      issues: write
+      issues: read
       id-token: write
     outputs:
-      created: ${{ steps.open.outputs.created }}
-      issue_number: ${{ steps.open.outputs.issue_number }}
+      run: ${{ steps.status.outputs.run }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -143,7 +144,7 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          python .github/scripts/rsi_propose.py status --max-open "${{ inputs.max_open || 2 }}"
+          python -I .github/scripts/rsi_propose.py status --max-open "${{ inputs.max_open || 2 }}"
 
       - name: Diagnose and propose
         if: steps.status.outputs.run == 'true'
@@ -160,20 +161,60 @@ jobs:
             --max-turns 40
             ${{ vars.AGENT_MODEL != '' && format('--model {0}', vars.AGENT_MODEL) || '' }}
 
+      - name: Hand over proposal
+        if: steps.status.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsi-proposal
+          path: .agent-out/rsi.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  register:
+    # 全新的 runner 和 checkout：Agent 在 propose job 里对文件系统做的任何改动都到不了这里，
+    # 能传过来的只有 rsi.json 这一个数据文件。这里也不注入任何 Anthropic 密钥。
+    needs: propose
+    if: needs.propose.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      created: ${{ steps.open.outputs.created }}
+      issue_number: ${{ steps.open.outputs.issue_number }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rsi-bench
+          path: .agent-in
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: rsi-proposal
+          path: .agent-out
+
       - id: open
         name: Validate proposal and open issue
-        if: steps.status.outputs.run == 'true'
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
-          python .github/scripts/rsi_propose.py open \
+          gh issue list --label source:rsi --state all --limit 50 \
+            --json number,title,state,labels,body > .agent-in/rsi-history.json
+          python -I .github/scripts/rsi_propose.py open \
             --max-open "${{ inputs.max_open || 2 }}" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
   triage:
-    needs: propose
-    if: needs.propose.outputs.created == 'true'
+    needs: register
+    if: needs.register.outputs.created == 'true'
     permissions:
       contents: write
       issues: write
@@ -182,6 +223,6 @@ jobs:
       id-token: write
     uses: ./.github/workflows/agent-triage.yml
     with:
-      issue_number: ${{ fromJSON(needs.propose.outputs.issue_number) }}
+      issue_number: ${{ fromJSON(needs.register.outputs.issue_number) }}
       source: rsi
     secrets: inherit

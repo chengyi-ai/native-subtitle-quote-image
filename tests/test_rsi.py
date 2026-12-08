@@ -59,6 +59,13 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(scores, {"a": 0.97, "b": 0.95})
         self.assertEqual(len(raised), 1)
 
+    def test_ratchet_does_not_freeze_a_failing_new_scenario(self):
+        baseline = {"scenarios": [record("a", 0.90)]}
+        updated, _ = BENCH.ratchet(card(record("a", 0.90), record("new", 0.0, passed=False)), baseline)
+        self.assertEqual([item["id"] for item in updated["scenarios"]], ["a"])
+        updated, _ = BENCH.ratchet(card(record("a", 0.90), record("new", 0.97)), baseline)
+        self.assertEqual([item["id"] for item in updated["scenarios"]], ["a", "new"])
+
     def test_ratchet_ignores_noise_within_tolerance(self):
         baseline = {"scenarios": [record("a", 0.90)]}
         _, raised = BENCH.ratchet(card(record("a", 0.92)), baseline)
@@ -214,6 +221,18 @@ class GuardrailTests(unittest.TestCase):
         script = (ROOT / ".github/scripts/open_agent_pr.sh").read_text(encoding="utf-8")
         self.assertIn("bench/", script)
         self.assertIn("rsi_bench", script)
+
+    def test_proposal_is_registered_outside_the_agent_job(self):
+        text = (ROOT / ".github/workflows/agent-rsi.yml").read_text(encoding="utf-8")
+        propose = text.split("\n  propose:\n", 1)[1].split("\n  register:\n", 1)[0]
+        register = text.split("\n  register:\n", 1)[1].split("\n  triage:\n", 1)[0]
+        self.assertIn("claude-code-action", propose)
+        self.assertNotIn("rsi_propose.py open", propose)
+        self.assertNotIn("issues: write", propose)
+        self.assertIn("rsi_propose.py open", register)
+        self.assertNotIn("claude-code-action", register)
+        self.assertNotIn("ANTHROPIC_API_KEY", register)
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", register)
 
     def test_rsi_label_and_trusted_source(self):
         labels = {label["name"] for label in json.loads((ROOT / ".github/labels.json").read_text(encoding="utf-8"))}
