@@ -30,7 +30,11 @@ SECRET_PATTERN = re.compile(r"(sk-ant-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20
 
 
 def redact(text):
-    """Never echo credentials into a public comment, whatever the agent wrote."""
+    """Never echo credentials into a public comment, whatever the agent wrote.
+
+    In agent-triage.yml this runs in the apply job, which has no Anthropic
+    secrets in its environment, so those are caught by SECRET_PATTERN alone.
+    """
     for name in SECRET_ENV:
         value = os.environ.get(name)
         if value and len(value) >= 8:

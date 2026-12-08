@@ -58,32 +58,30 @@ jobs:
             echo "::notice::未配置 ANTHROPIC_API_KEY 或 CLAUDE_CODE_OAUTH_TOKEN，跳过 Agent 步骤。配置方法见 docs/agent-workflow.md"
           fi
 
-  triage:
+  assess:
+    # Agent 在这个 job 里只产出 triage.json。它读的 issue 正文任何人都能写，可能含提示注入，
+    # 而 Write 工具没有路径限制，Agent 可能改写仓库脚本或放下遮蔽标准库的模块。
+    # 所以这个 job 不执行任何 Agent 之后的仓库脚本、没有 issue 写权限；落标签和评论放到下面全新的 apply job。
     needs: preflight
     if: needs.preflight.outputs.ready == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
-      issues: write
+      issues: read
       id-token: write
-    outputs:
-      implement: ${{ steps.apply.outputs.implement }}
-      issue_number: ${{ steps.ctx.outputs.issue }}
     env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
+      ISSUE: ${{ inputs.issue_number || github.event.issue.number }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - id: ctx
-        run: |
-          issue="${{ inputs.issue_number || github.event.issue.number }}"
-          echo "issue=${issue}" >> "$GITHUB_OUTPUT"
-          .github/scripts/dump_issue.sh "$issue"
-          echo "association=$(cat .agent-in/association.txt)" >> "$GITHUB_OUTPUT"
+      - name: Dump issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: .github/scripts/dump_issue.sh "$ISSUE"
 
       - name: Assess feasibility
         uses: anthropics/claude-code-action@v1
@@ -95,28 +93,72 @@ jobs:
           allowed_non_write_users: "*"
           prompt: |
             阅读 .github/agent/triage.md 并严格按其执行。
-            待评估的是 issue #${{ steps.ctx.outputs.issue }}，内容在 .agent-in/issue.json。
+            待评估的是 issue #${{ env.ISSUE }}，内容在 .agent-in/issue.json。
           claude_args: >-
             --allowedTools "Read,Glob,Grep,Write"
             --max-turns 30
             ${{ vars.AGENT_MODEL != '' && format('--model {0}', vars.AGENT_MODEL) || '' }}
 
+      - name: Hand over verdict
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-triage-${{ env.ISSUE }}
+          path: .agent-out/triage.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  apply:
+    # 全新的 runner 和 checkout：Agent 在 assess job 里对文件系统做的任何改动都到不了这里，
+    # 能传过来的只有 triage.json 这一个数据文件。这里不注入任何 Anthropic 密钥，
+    # 用 python -I 运行，不把脚本目录、当前目录和 PYTHON* 环境变量带进模块搜索路径。
+    needs: assess
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      implement: ${{ steps.apply.outputs.implement }}
+      issue_number: ${{ steps.ctx.outputs.issue }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ISSUE: ${{ inputs.issue_number || github.event.issue.number }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-triage-${{ env.ISSUE }}
+          path: .agent-out
+
+      - id: ctx
+        name: Resolve issue context
+        run: |
+          echo "issue=${ISSUE}" >> "$GITHUB_OUTPUT"
+          association="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE}" --jq .author_association)"
+          echo "association=${association}" >> "$GITHUB_OUTPUT"
+
       - id: apply
         name: Apply verdict
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ASSOCIATION: ${{ steps.ctx.outputs.association }}
+          SOURCE: ${{ inputs.source || 'github' }}
+          AUTO_IMPLEMENT: ${{ vars.AGENT_AUTO_IMPLEMENT || 'false' }}
         run: |
-          python .github/scripts/apply_triage.py \
+          python -I .github/scripts/apply_triage.py \
             --result .agent-out/triage.json \
-            --issue "${{ steps.ctx.outputs.issue }}" \
-            --association "${{ steps.ctx.outputs.association }}" \
-            --source "${{ inputs.source || 'github' }}" \
-            --auto-implement "${{ vars.AGENT_AUTO_IMPLEMENT || 'false' }}"
+            --issue "$ISSUE" \
+            --association "$ASSOCIATION" \
+            --source "$SOURCE" \
+            --auto-implement "$AUTO_IMPLEMENT"
 
   implement:
-    needs: triage
-    if: needs.triage.outputs.implement == 'true'
+    needs: apply
+    if: needs.apply.outputs.implement == 'true'
     permissions:
       contents: write
       issues: write
@@ -125,5 +167,5 @@ jobs:
       id-token: write
     uses: ./.github/workflows/agent-implement.yml
     with:
-      issue_number: ${{ fromJSON(needs.triage.outputs.issue_number) }}
+      issue_number: ${{ fromJSON(needs.apply.outputs.issue_number) }}
     secrets: inherit

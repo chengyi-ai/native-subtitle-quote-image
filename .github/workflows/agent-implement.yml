@@ -34,8 +34,14 @@ jobs:
       github.event_name != 'issues' ||
       (github.event.label.name == 'agent:implement' && github.event.issue.state == 'open')
     runs-on: ubuntu-latest
+    permissions:
+      issues: write
     outputs:
       ready: ${{ steps.check.outputs.ready }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ISSUE: ${{ inputs.issue_number || github.event.issue.number }}
     steps:
       - id: check
         env:
@@ -46,20 +52,31 @@ jobs:
             echo "::notice::未配置 ANTHROPIC_API_KEY 或 CLAUDE_CODE_OAUTH_TOKEN，跳过 Agent 步骤。配置方法见 docs/agent-workflow.md"
           fi
 
+      - name: Mark in progress
+        # 标签在 Agent 开始前由这里改好，Agent 所在的 job 因此只需要只读的 issue 权限。
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          gh issue edit "$ISSUE" --add-label agent:in-progress
+          for label in agent:implement agent:failed status:awaiting-maintainer; do
+            gh issue edit "$ISSUE" --remove-label "$label" >/dev/null 2>&1 || true
+          done
+
   implement:
+    # Agent 在这个 job 里改工作区并跑测试。它有 Bash(python:*)，等于能执行任意代码，
+    # 所以这个 job 只拿只读 token，不碰 AGENT_GITHUB_TOKEN，也不提交和推送。
+    # 产出只有一个补丁、PR 标题/说明和测试日志，交给下面全新的 publish job。
     needs: preflight
     if: needs.preflight.outputs.ready == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
-      contents: write
-      issues: write
-      pull-requests: write
-      actions: write
+      contents: read
+      issues: read
       id-token: write
+    outputs:
+      base_sha: ${{ steps.base.outputs.sha }}
+      tests_ok: ${{ steps.handoff.outputs.tests_ok }}
     env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
       ISSUE: ${{ inputs.issue_number || github.event.issue.number }}
     steps:
       - uses: actions/checkout@v7
@@ -76,12 +93,13 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r skills/native-subtitle-quote-image/requirements.txt
 
-      - name: Prepare context
+      - id: base
+        name: Prepare context
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh issue edit "$ISSUE" --add-label agent:in-progress
-          for label in agent:implement agent:failed status:awaiting-maintainer; do
-            gh issue edit "$ISSUE" --remove-label "$label" >/dev/null 2>&1 || true
-          done
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           .github/scripts/dump_issue.sh "$ISSUE"
 
       - name: Implement and test
@@ -98,6 +116,76 @@ jobs:
             --max-turns 80
             ${{ vars.AGENT_MODEL != '' && format('--model {0}', vars.AGENT_MODEL) || '' }}
 
+      - id: handoff
+        name: Test and package changes
+        # 这一步跑在 Agent 改过的工作区里，结果只当参考：真正的门槛是 PR 上的 Validate CI 和维护者审查。
+        # 补丁相对 Agent 开始前的提交生成；被 .gitignore 忽略的文件（如 .pyc）不会进补丁。
+        # 交接目录放在工作区外，避免被 git add -A 收进补丁。
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          HANDOFF: ${{ runner.temp }}/agent-handoff
+        run: |
+          rm -rf "$HANDOFF"
+          mkdir "$HANDOFF"
+          tests_ok=true
+          {
+            python scripts/validate_repo.py
+            python -m unittest discover -s tests
+          } > "$HANDOFF/test.log" 2>&1 || tests_ok=false
+          echo "tests_ok=${tests_ok}" >> "$GITHUB_OUTPUT"
+          git add -A
+          git diff --cached --binary "$BASE_SHA" > "$HANDOFF/changes.patch"
+          for name in pr-title.txt pr-body.md; do
+            if [ -f ".agent-out/$name" ] && [ ! -L ".agent-out/$name" ]; then
+              cp ".agent-out/$name" "$HANDOFF/$name"
+            fi
+          done
+
+      - name: Hand over changes
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-implement-${{ env.ISSUE }}
+          path: ${{ runner.temp }}/agent-handoff/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    # 全新的 runner 和 checkout：Agent 在 implement job 里对文件系统、.git 和 Python 环境做的改动都到不了这里，
+    # 能传过来的只有补丁和几份文本。这里不注入 Anthropic 密钥，也不运行补丁里的任何代码，
+    # 只用 git / gh 检查改动边界、提交、推送并建 PR。
+    needs: [preflight, implement]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ISSUE: ${{ inputs.issue_number || github.event.issue.number }}
+    steps:
+      - name: Check base commit
+        env:
+          BASE_SHA: ${{ needs.implement.outputs.base_sha }}
+        run: |
+          if ! printf '%s' "$BASE_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::implement job 未给出有效的基准提交"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.implement.outputs.base_sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-implement-${{ env.ISSUE }}
+          path: .agent-out
+
       - id: pr
         name: Validate, push and open PR
         env:
@@ -106,10 +194,24 @@ jobs:
           PUSH_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN || github.token }}
           USING_FALLBACK_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN == '' }}
           BASE_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          TESTS_OK: ${{ needs.implement.outputs.tests_ok }}
         run: .github/scripts/open_agent_pr.sh "$ISSUE"
 
+  report:
+    needs: [preflight, implement, publish]
+    if: >-
+      always() &&
+      needs.preflight.outputs.ready == 'true' &&
+      (needs.implement.result == 'failure' || needs.publish.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ISSUE: ${{ inputs.issue_number || github.event.issue.number }}
+    steps:
       - name: Report failure
-        if: failure()
         run: |
           gh issue edit "$ISSUE" --add-label agent:failed --remove-label agent:in-progress || true
           gh issue comment "$ISSUE" --body "🤖 Agent 编码流程异常中止，详见 ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true

@@ -32,7 +32,7 @@
 | ① 收集 | Issue 模板 | 用户在 GitHub 提 issue | 结构化的 bug / 功能建议 |
 | ② 评估 | `agent-triage.yml` | 新 issue、维护者评论 `/triage`、被 ① 调用 | `triage:*`、`type:*`、`size:*`、`risk:*`、`release:*` 标签 + 评估评论 |
 | ③ 编码 | `agent-implement.yml` | 满足自动条件、维护者加 `agent:implement`、手动运行 | 改动 + 测试，跑通 `validate_repo.py` 与 `unittest` |
-| ④ PR | `.github/scripts/open_agent_pr.sh` | ③ 完成后 | `agent/issue-N` 分支上的 PR，`Closes #N`；测试失败则提交为草稿 |
+| ④ PR | `.github/scripts/open_agent_pr.sh` | ③ 完成后，在独立的 `publish` job 里应用 Agent 交来的补丁 | `agent/issue-N` 分支上的 PR，`Closes #N`；测试失败则提交为草稿 |
 | ⑤ 审查 | `validate.yml`、`agent-review.yml`、`release-label.yml`、`claude.yml` | PR 打开/更新；维护者 `@claude` | CI 结果、Agent 行内审查意见；`@claude` 可按意见继续改 |
 | ⑥ 发包 | `release.yml` | 带 `release:patch/minor/major` 的 PR 合并；或手动运行 | 升版本号、`vX.Y.Z` tag、附 Skill 压缩包的 GitHub Release |
 
@@ -93,8 +93,19 @@ GITHUB_TOKEN=... python scripts/submit_feedback.py \
 ## 安全设计
 
 - **用户文本不进 prompt**：issue 内容写入 `.agent-in/issue.json`，Agent 被告知它是不可信数据。
-- **评估 Agent 没有执行权**：只有 Read / Glob / Grep / Write，不能运行命令，也没有 GitHub 写权限；标签和评论由 `apply_triage.py` 根据 JSON 结论写入，并过滤疑似凭据。
-- **编码 Agent 不能提交和推送**：checkout 不保留凭据；只允许运行 Python 和只读 git 命令。改动 `.github/`、`.codex-plugin/` 或 `VERSION` 会被拒绝。
+- **运行 Agent 的 job 和握有写权限的 job 分开**：issue 正文任何人都能写，提示注入可能让 Agent 改写仓库脚本，或放下遮蔽标准库的模块（`json.py`、被 `.gitignore` 忽略的 `.pyc` 等）。所以 Agent 所在的 job 只拿只读 token，产出经 `actions/upload-artifact` 交出；后续动作在**全新 runner、全新 checkout** 的另一个 job 里完成，Agent 对文件系统、`.git` 和 Python 环境的改动都带不过去，那个 job 也不注入 Anthropic 密钥。
+
+  | 工作流 | Agent job（只读） | 交接物 | 写入 job |
+  |---|---|---|---|
+  | `agent-triage.yml` | `assess`：Read / Glob / Grep / Write | `triage.json` | `apply`：重新取 `author_association`，`python -I` 运行 `apply_triage.py` 写标签和评论 |
+  | `agent-implement.yml` | `implement`：可编辑文件、运行 Python，改完在同一 job 跑校验与测试 | 相对起点提交的 `git diff --binary` 补丁、PR 标题/说明、测试日志 | `publish`：`git apply` 补丁后由 `open_agent_pr.sh` 检查改动边界、提交、推送、建 PR，不运行补丁里的任何代码 |
+
+- **评估 Agent 没有执行权**：只有 Read / Glob / Grep / Write，不能运行命令，也没有 GitHub 写权限；标签和评论由 `apply_triage.py` 根据 JSON 结论写入，并用正则过滤疑似凭据（`apply` job 里没有 Anthropic 密钥，也就不存在“按值遮蔽”）。
+- **编码 Agent 不能提交和推送**：checkout 不保留凭据，所在 job 的 token 只读，拿不到 `AGENT_GITHUB_TOKEN`。改动 `.github/`、`.codex-plugin/` 或 `VERSION` 会在 `publish` 里被拒绝；`git apply` 本身拒绝写入 `.git/` 和穿过符号链接的路径。
+- **残余风险**：
+  - 编码 Agent 有 `Bash(python:*)`，在自己的 job 里可能读到 Anthropic 凭据和只读的 `GITHUB_TOKEN`；后者在 job 结束后失效，前者需要定期轮换，并只给 Agent 专用的 key。
+  - `implement` job 里的测试结果（决定 PR 是否为草稿）可被 Agent 伪造，只作参考；真正的门槛是 PR 上的 Validate CI 和维护者审查。
+  - 补丁可能修改 `.gitignore`、测试或任意 Skill 代码，这些都会出现在 PR diff 里，由维护者审查把关。
 - **外部用户提的 issue 不会自动编码**，必须维护者加 `agent:implement`。
 - **fork 来的 PR 不跑 Agent Review**（拿不到密钥），由维护者手动 `@claude` 或审查。
 - **合并永远需要人工审批**，发版只在合并后、且 PR 带明确 `release:*` 标签时发生。

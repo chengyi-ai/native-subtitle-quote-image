@@ -193,6 +193,79 @@ class SubmitFeedbackTests(unittest.TestCase):
         self.assertEqual(payload["client_payload"]["platform"], "微博")
 
 
+def workflow_jobs(relative):
+    """Split a workflow's top-level jobs by indentation, dropping comments; CI has no PyYAML."""
+    lines = (ROOT / relative).read_text(encoding="utf-8").splitlines()
+    start = lines.index("jobs:") + 1
+    jobs, name = {}, None
+    for line in lines[start:]:
+        if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+            name = line.strip()[:-1]
+            jobs[name] = []
+        elif line and not line.startswith(" ") and not line.startswith("#"):
+            break
+        elif name and not line.lstrip().startswith("#"):
+            jobs[name].append(line)
+    return {key: "\n".join(body) for key, body in jobs.items()}
+
+
+AGENT_ACTION = "anthropics/claude-code-action"
+ANTHROPIC_SECRETS = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+
+
+class WorkflowIsolationTests(unittest.TestCase):
+    """The job that runs an agent on untrusted text must not also run privileged scripts."""
+
+    def test_job_splitter_sees_every_job(self):
+        self.assertEqual(
+            set(workflow_jobs(".github/workflows/agent-triage.yml")), {"preflight", "assess", "apply", "implement"}
+        )
+        self.assertEqual(
+            set(workflow_jobs(".github/workflows/agent-implement.yml")),
+            {"preflight", "implement", "publish", "report"},
+        )
+
+    def test_triage_agent_job_does_not_apply_verdict(self):
+        jobs = workflow_jobs(".github/workflows/agent-triage.yml")
+        agent_jobs = [name for name, body in jobs.items() if AGENT_ACTION in body]
+        self.assertEqual(agent_jobs, ["assess"])
+        self.assertNotIn("apply_triage.py", jobs["assess"])
+        self.assertNotIn("issues: write", jobs["assess"])
+        self.assertIn("actions/upload-artifact", jobs["assess"])
+
+    def test_triage_apply_job_has_no_agent_secrets(self):
+        apply = workflow_jobs(".github/workflows/agent-triage.yml")["apply"]
+        self.assertIn("python -I .github/scripts/apply_triage.py", apply)
+        self.assertIn("actions/download-artifact", apply)
+        self.assertIn("author_association", apply)
+        self.assertNotIn(AGENT_ACTION, apply)
+        for name in ANTHROPIC_SECRETS:
+            self.assertNotIn(name, apply)
+
+    def test_triage_hands_off_to_implement_from_apply_job(self):
+        implement = workflow_jobs(".github/workflows/agent-triage.yml")["implement"]
+        self.assertIn("needs: apply", implement)
+        self.assertNotIn("needs.triage", implement)
+
+    def test_implement_agent_job_cannot_push(self):
+        jobs = workflow_jobs(".github/workflows/agent-implement.yml")
+        agent_jobs = [name for name, body in jobs.items() if AGENT_ACTION in body]
+        self.assertEqual(agent_jobs, ["implement"])
+        agent = jobs["implement"]
+        for marker in ("open_agent_pr.sh", "AGENT_GITHUB_TOKEN", "PUSH_TOKEN", "contents: write", "issues: write"):
+            self.assertNotIn(marker, agent)
+
+    def test_implement_publish_job_runs_no_agent_code(self):
+        publish = workflow_jobs(".github/workflows/agent-implement.yml")["publish"]
+        self.assertIn("open_agent_pr.sh", publish)
+        self.assertIn("actions/download-artifact", publish)
+        for marker in (AGENT_ACTION, "setup-python", "pip install", *ANTHROPIC_SECRETS):
+            self.assertNotIn(marker, publish)
+        script = (ROOT / ".github/scripts/open_agent_pr.sh").read_text(encoding="utf-8")
+        self.assertNotIn("python", script)
+        self.assertIn("git apply", script)
+
+
 class LabelConfigTests(unittest.TestCase):
     def test_every_label_used_by_scripts_is_defined(self):
         defined = {label["name"] for label in json.loads((ROOT / ".github/labels.json").read_text(encoding="utf-8"))}

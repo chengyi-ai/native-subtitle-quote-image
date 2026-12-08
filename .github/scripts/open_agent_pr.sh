@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
-# Agent 结束后：检查改动边界 → 跑校验与测试 → 提交并推送到 agent/issue-N → 创建或更新 PR。
+# Agent 结束后：应用补丁 → 检查改动边界 → 提交并推送到 agent/issue-N → 创建或更新 PR。
+# 在 agent-implement.yml 的 publish job 里运行：全新 checkout，.agent-out/ 是 implement job 交来的
+# changes.patch、pr-title.txt、pr-body.md、test.log。这里握有推送 token，所以不执行补丁里的任何代码，
+# 校验与测试已在没有写权限的 implement job 里跑过，结果通过 TESTS_OK 传入。
 set -euo pipefail
 issue="$1"
 branch="agent/issue-${issue}"
 title_file=.agent-out/pr-title.txt
 body_file=.agent-out/pr-body.md
+patch_file=.agent-out/changes.patch
 touch "$body_file"
+
+if [ -s "$patch_file" ]; then
+  # git apply 拒绝写入 .git/ 和穿过符号链接的路径。
+  git apply --whitespace=nowarn "$patch_file"
+fi
 
 changed="$(git -c core.quotePath=false status --porcelain --untracked-files=all | sed 's/^...//')"
 if [ -z "$changed" ]; then
@@ -27,11 +36,11 @@ if [ -n "$forbidden" ]; then
   exit 1
 fi
 
-tests_ok=true
-{
-  python scripts/validate_repo.py
-  python -m unittest discover -s tests
-} > .agent-out/test.log 2>&1 || tests_ok=false
+tests_ok=false
+if [ "${TESTS_OK:-false}" = "true" ]; then
+  tests_ok=true
+fi
+touch .agent-out/test.log
 
 title="$(head -n 1 "$title_file" 2>/dev/null || true)"
 [ -n "$title" ] || title="$(gh issue view "$issue" --json title --jq '"fix: " + .title')"
