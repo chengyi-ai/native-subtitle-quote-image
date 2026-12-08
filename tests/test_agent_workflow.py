@@ -266,6 +266,14 @@ class WorkflowIsolationTests(unittest.TestCase):
         self.assertIn("git apply", script)
 
 
+    def test_implement_report_covers_cancelled_runs(self):
+        report = workflow_jobs(".github/workflows/agent-implement.yml")["report"]
+        self.assertIn("always()", report)
+        self.assertIn('"cancelled"', report)
+        for job in ("preflight", "implement", "publish"):
+            self.assertIn(f"needs.{job}.result", report)
+
+
 class LabelConfigTests(unittest.TestCase):
     def test_every_label_used_by_scripts_is_defined(self):
         defined = {label["name"] for label in json.loads((ROOT / ".github/labels.json").read_text(encoding="utf-8"))}

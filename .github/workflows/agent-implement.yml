@@ -198,11 +198,15 @@ jobs:
         run: .github/scripts/open_agent_pr.sh "$ISSUE"
 
   report:
+    # 失败、超时和取消都要上报，否则 issue 会一直留着 agent:in-progress。
+    # preflight 打标签失败时 implement 被跳过，也算在内。
     needs: [preflight, implement, publish]
     if: >-
       always() &&
       needs.preflight.outputs.ready == 'true' &&
-      (needs.implement.result == 'failure' || needs.publish.result == 'failure')
+      (contains(fromJSON('["failure", "cancelled"]'), needs.preflight.result) ||
+       contains(fromJSON('["failure", "cancelled"]'), needs.implement.result) ||
+       contains(fromJSON('["failure", "cancelled"]'), needs.publish.result))
     runs-on: ubuntu-latest
     permissions:
       issues: write
