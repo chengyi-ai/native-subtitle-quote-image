@@ -15,11 +15,15 @@ touch "$body_file"
 # Agent 不允许修改的路径。bench/ 与 rsi_bench.py 是 RSI 闭环的“尺子”，Agent 改它们等于给自己改分。
 forbidden_re='^(\.github/|\.codex-plugin/|skills/native-subtitle-quote-image/VERSION$|bench/|scripts/rsi_bench\.py$)'
 
+# 越界时脚本自己留言并打 agent:failed，然后以专用退出码 3 结束；
+# 工作流据此跳过 report job 的通用“异常中止”留言，避免同一件事在 issue 上说两遍。
+EXIT_FORBIDDEN=3
+
 reject_forbidden() {
   printf '### 🤖 Agent 改动越界，已中止\n\n以下文件不允许由 Agent 修改：\n\n```\n%s\n```\n' "$1" > .agent-out/comment.md
   gh issue comment "$issue" --body-file .agent-out/comment.md
   gh issue edit "$issue" --add-label agent:failed --remove-label agent:in-progress
-  exit 1
+  exit "$EXIT_FORBIDDEN"
 }
 
 if [ -s "$patch_file" ]; then

@@ -287,6 +287,14 @@ class WorkflowIsolationTests(unittest.TestCase):
         for job in ("preflight", "implement", "publish"):
             self.assertIn(f"needs.{job}.result", report)
 
+    def test_forbidden_patch_is_not_reported_twice(self):
+        jobs = workflow_jobs(".github/workflows/agent-implement.yml")
+        self.assertIn("rejected: ${{ steps.pr.outputs.rejected }}", jobs["publish"])
+        self.assertIn('"$status" -eq 3', jobs["publish"])
+        self.assertIn("needs.publish.outputs.rejected != 'true'", jobs["report"])
+        script = (ROOT / ".github/scripts/open_agent_pr.sh").read_text(encoding="utf-8")
+        self.assertIn("EXIT_FORBIDDEN=3", script)
+
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "需要 bash 和 git")
 class OpenAgentPrBoundaryTests(unittest.TestCase):
@@ -332,7 +340,7 @@ class OpenAgentPrBoundaryTests(unittest.TestCase):
         return repo, result, log.read_text(encoding="utf-8") if log.exists() else ""
 
     def assert_rejected_before_apply(self, repo, result, gh_log, expected):
-        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.returncode, 3, result.stderr)  # 越界专用退出码
         self.assertEqual(self.git(repo, "status", "--porcelain"), "", "越界补丁不应落盘")
         self.assertIn("issue comment 7", gh_log)
         self.assertIn("agent:failed", gh_log)

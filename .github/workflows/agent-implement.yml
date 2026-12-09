@@ -162,6 +162,8 @@ jobs:
       issues: write
       pull-requests: write
       actions: write
+    outputs:
+      rejected: ${{ steps.pr.outputs.rejected }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -196,20 +198,27 @@ jobs:
           BASE_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
           TESTS_OK: ${{ needs.implement.outputs.tests_ok }}
         # 从仓库外的副本运行：补丁会改动工作区，不能让 bash 继续从可能被改写的文件里读命令。
+        # 退出码 3 表示补丁越界、脚本已在 issue 上说明：job 照样标红，但让 report 不再重复留言。
         run: |
           cp .github/scripts/open_agent_pr.sh "$RUNNER_TEMP/open_agent_pr.sh"
-          bash "$RUNNER_TEMP/open_agent_pr.sh" "$ISSUE"
+          status=0
+          bash "$RUNNER_TEMP/open_agent_pr.sh" "$ISSUE" || status=$?
+          if [ "$status" -eq 3 ]; then
+            echo "rejected=true" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
 
   report:
     # 失败、超时和取消都要上报，否则 issue 会一直留着 agent:in-progress。
-    # preflight 打标签失败时 implement 被跳过，也算在内。
+    # preflight 打标签失败时 implement 被跳过，也算在内。补丁越界时脚本已自行留言，不再重复。
     needs: [preflight, implement, publish]
     if: >-
       always() &&
       needs.preflight.outputs.ready == 'true' &&
       (contains(fromJSON('["failure", "cancelled"]'), needs.preflight.result) ||
        contains(fromJSON('["failure", "cancelled"]'), needs.implement.result) ||
-       contains(fromJSON('["failure", "cancelled"]'), needs.publish.result))
+       (contains(fromJSON('["failure", "cancelled"]'), needs.publish.result) &&
+        needs.publish.outputs.rejected != 'true'))
     runs-on: ubuntu-latest
     permissions:
       issues: write
