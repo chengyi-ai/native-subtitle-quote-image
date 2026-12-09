@@ -3,6 +3,7 @@
   {"name": "source:github", "color": "c5def5", "description": "来自 GitHub issue"},
   {"name": "source:community", "color": "c5def5", "description": "来自社区（Discussions、群聊、论坛）"},
   {"name": "source:social", "color": "c5def5", "description": "来自社交媒体"},
+  {"name": "source:rsi", "color": "c5def5", "description": "来自 RSI 自我改进闭环（定时基准 + Agent 提案）"},
   {"name": "triage:accepted", "color": "0e8a16", "description": "Agent 评估：可行"},
   {"name": "triage:needs-info", "color": "d4c5f9", "description": "Agent 评估：信息不足"},
   {"name": "triage:rejected", "color": "b60205", "description": "Agent 评估：不建议采纳"},

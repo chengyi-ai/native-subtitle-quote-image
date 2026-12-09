@@ -513,7 +513,7 @@ On systems whose default encoding is not UTF-8 (for example GBK on Simplified Ch
 
 ## Feedback and contributing
 
-Open an [issue](https://github.com/chengyi-ai/native-subtitle-quote-image/issues) for bugs or ideas (for rendering problems, attach a screenshot of the page that went wrong), or reach the author on social media. New issues are assessed by an agent; feasible requests are implemented, tested and opened as PRs by the agent, then reviewed and merged by a maintainer before an automatic release. See the [agent workflow guide](docs/agent-workflow.md) (Chinese).
+Open an [issue](https://github.com/chengyi-ai/native-subtitle-quote-image/issues) for bugs or ideas (for rendering problems, attach a screenshot of the page that went wrong), or reach the author on social media. New issues are assessed by an agent; feasible requests are implemented, tested and opened as PRs by the agent, then reviewed and merged by a maintainer before an automatic release. Each week a benchmark on synthetic videos also runs, and an agent proposes a fix for the weakest result (the RSI self-improvement loop). See the [agent workflow guide](docs/agent-workflow.md) (Chinese).
 
 ## Star History
 

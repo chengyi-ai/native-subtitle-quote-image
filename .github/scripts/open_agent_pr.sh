@@ -28,7 +28,8 @@ if [ -z "$changed" ]; then
   exit 0
 fi
 
-forbidden="$(printf '%s\n' "$changed" | grep -E '^(\.github/|\.codex-plugin/|skills/native-subtitle-quote-image/VERSION$)' || true)"
+# bench/ 与 rsi_bench.py 是 RSI 闭环的“尺子”，Agent 改它们等于给自己改分。
+forbidden="$(printf '%s\n' "$changed" | grep -E '^(\.github/|\.codex-plugin/|skills/native-subtitle-quote-image/VERSION$|bench/|scripts/rsi_bench\.py$)' || true)"
 if [ -n "$forbidden" ]; then
   printf '### 🤖 Agent 改动越界，已中止\n\n以下文件不允许由 Agent 修改：\n\n```\n%s\n```\n' "$forbidden" > .agent-out/comment.md
   gh issue comment "$issue" --body-file .agent-out/comment.md

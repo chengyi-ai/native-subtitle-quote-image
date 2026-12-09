@@ -21,7 +21,8 @@ RISKS = {"low", "medium", "high"}
 RELEASES = {"patch", "minor", "major", "skip"}
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 # 由维护者控制的入口（repository_dispatch / 手动登记）创建的反馈视为已过一道人工筛选。
-TRUSTED_SOURCES = {"community", "social"}
+# rsi 来自仓库自己的定时基准：证据是测量数据而不是外部文本，提案还经过 rsi_propose.py 校验。
+TRUSTED_SOURCES = {"community", "social", "rsi"}
 MANAGED_PREFIXES = ("triage:", "type:", "size:", "risk:")
 MANAGED_LABELS = {"needs-triage", "status:awaiting-maintainer"}
 MARKER = "<!-- agent-triage -->"
