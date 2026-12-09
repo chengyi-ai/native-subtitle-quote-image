@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -191,6 +192,200 @@ class SubmitFeedbackTests(unittest.TestCase):
         payload = SUBMIT.build_payload(args)
         self.assertEqual(payload["event_type"], "feedback")
         self.assertEqual(payload["client_payload"]["platform"], "微博")
+
+
+def workflow_jobs(relative):
+    """Split a workflow's top-level jobs by indentation, dropping comments; CI has no PyYAML."""
+    lines = (ROOT / relative).read_text(encoding="utf-8").splitlines()
+    start = lines.index("jobs:") + 1
+    jobs, name = {}, None
+    for line in lines[start:]:
+        if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+            name = line.strip()[:-1]
+            jobs[name] = []
+        elif line and not line.startswith(" ") and not line.startswith("#"):
+            break
+        elif name and not line.lstrip().startswith("#"):
+            jobs[name].append(line)
+    return {key: "\n".join(body) for key, body in jobs.items()}
+
+
+AGENT_ACTION = "anthropics/claude-code-action"
+ANTHROPIC_SECRETS = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+
+
+class WorkflowIsolationTests(unittest.TestCase):
+    """The job that runs an agent on untrusted text must not also run privileged scripts."""
+
+    def test_job_splitter_sees_every_job(self):
+        self.assertEqual(
+            set(workflow_jobs(".github/workflows/agent-triage.yml")),
+            {"preflight", "assess", "apply", "report", "implement"},
+        )
+        self.assertEqual(
+            set(workflow_jobs(".github/workflows/agent-implement.yml")),
+            {"preflight", "implement", "publish", "report"},
+        )
+
+    def test_triage_agent_job_does_not_apply_verdict(self):
+        jobs = workflow_jobs(".github/workflows/agent-triage.yml")
+        agent_jobs = [name for name, body in jobs.items() if AGENT_ACTION in body]
+        self.assertEqual(agent_jobs, ["assess"])
+        self.assertNotIn("apply_triage.py", jobs["assess"])
+        self.assertNotIn("issues: write", jobs["assess"])
+        self.assertIn("actions/upload-artifact", jobs["assess"])
+        # 结论在隐藏目录 .agent-out/ 下，upload-artifact v4.4+ 默认会跳过。
+        self.assertIn("include-hidden-files: true", jobs["assess"])
+
+    def test_triage_apply_job_has_no_agent_secrets(self):
+        apply = workflow_jobs(".github/workflows/agent-triage.yml")["apply"]
+        self.assertIn("python -I .github/scripts/apply_triage.py", apply)
+        self.assertIn("actions/download-artifact", apply)
+        self.assertIn("author_association", apply)
+        self.assertNotIn(AGENT_ACTION, apply)
+        for name in ANTHROPIC_SECRETS:
+            self.assertNotIn(name, apply)
+
+    def test_triage_hands_off_to_implement_from_apply_job(self):
+        implement = workflow_jobs(".github/workflows/agent-triage.yml")["implement"]
+        self.assertIn("needs: apply", implement)
+        self.assertNotIn("needs.triage", implement)
+
+    def test_implement_agent_job_cannot_push(self):
+        jobs = workflow_jobs(".github/workflows/agent-implement.yml")
+        agent_jobs = [name for name, body in jobs.items() if AGENT_ACTION in body]
+        self.assertEqual(agent_jobs, ["implement"])
+        agent = jobs["implement"]
+        for marker in ("open_agent_pr.sh", "AGENT_GITHUB_TOKEN", "PUSH_TOKEN", "contents: write", "issues: write"):
+            self.assertNotIn(marker, agent)
+
+    def test_implement_publish_job_runs_no_agent_code(self):
+        publish = workflow_jobs(".github/workflows/agent-implement.yml")["publish"]
+        self.assertIn("open_agent_pr.sh", publish)
+        self.assertIn("actions/download-artifact", publish)
+        for marker in (AGENT_ACTION, "setup-python", "pip install", *ANTHROPIC_SECRETS):
+            self.assertNotIn(marker, publish)
+        script = (ROOT / ".github/scripts/open_agent_pr.sh").read_text(encoding="utf-8")
+        self.assertNotIn("python", script)
+        self.assertIn("git apply", script)
+
+    def test_triage_report_covers_failed_and_cancelled_runs(self):
+        report = workflow_jobs(".github/workflows/agent-triage.yml")["report"]
+        self.assertIn("always()", report)
+        self.assertIn('"cancelled"', report)
+        for job in ("assess", "apply"):
+            self.assertIn(f"needs.{job}.result", report)
+        self.assertIn("issues: write", report)
+        # 上报 job 只发固定文案，不碰 Agent 产出，也不需要 Agent 凭据。
+        for marker in ("download-artifact", "checkout", AGENT_ACTION, *ANTHROPIC_SECRETS):
+            self.assertNotIn(marker, report)
+
+    def test_implement_report_covers_cancelled_runs(self):
+        report = workflow_jobs(".github/workflows/agent-implement.yml")["report"]
+        self.assertIn("always()", report)
+        self.assertIn('"cancelled"', report)
+        for job in ("preflight", "implement", "publish"):
+            self.assertIn(f"needs.{job}.result", report)
+
+    def test_forbidden_patch_is_not_reported_twice(self):
+        jobs = workflow_jobs(".github/workflows/agent-implement.yml")
+        self.assertIn("rejected: ${{ steps.pr.outputs.rejected }}", jobs["publish"])
+        self.assertIn('"$status" -eq 3', jobs["publish"])
+        self.assertIn("needs.publish.outputs.rejected != 'true'", jobs["report"])
+        script = (ROOT / ".github/scripts/open_agent_pr.sh").read_text(encoding="utf-8")
+        self.assertIn("EXIT_FORBIDDEN=3", script)
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "需要 bash 和 git")
+class OpenAgentPrBoundaryTests(unittest.TestCase):
+    """open_agent_pr.sh 握有推送 token：越界补丁必须在应用前被拒绝，一个字节都不落盘。"""
+
+    def git(self, repo, *args):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+            cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8",
+        ).stdout
+
+    def run_with_patch(self, edit):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        repo = tmp / "repo"
+        script = repo / ".github/scripts/open_agent_pr.sh"
+        script.parent.mkdir(parents=True)
+        shutil.copy(ROOT / ".github/scripts/open_agent_pr.sh", script)
+        (repo / "README.md").write_text("hello\n", encoding="utf-8")
+        (repo / ".gitignore").write_text(".agent-out/\n", encoding="utf-8")
+        self.git(repo, "init", "-q")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "init")
+        edit(repo)
+        self.git(repo, "add", "-A")
+        patch = self.git(repo, "diff", "--cached", "--binary", "HEAD")
+        self.git(repo, "reset", "-q", "--hard", "HEAD")
+        self.git(repo, "clean", "-qfd")
+        (repo / ".agent-out").mkdir()
+        (repo / ".agent-out/changes.patch").write_text(patch, encoding="utf-8")
+
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        log = tmp / "gh.log"
+        fake_gh = bin_dir / "gh"
+        fake_gh.write_text(f'#!/bin/sh\necho "$*" >> "{log}"\n', encoding="utf-8")
+        fake_gh.chmod(0o755)
+        runner = tmp / "open_agent_pr.sh"  # 和工作流一样，从仓库外的副本运行
+        shutil.copy(script, runner)
+        env = {k: v for k, v in os.environ.items() if k not in {"PUSH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"}}
+        env["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+        result = subprocess.run(["bash", str(runner), "7"], cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8")
+        return repo, result, log.read_text(encoding="utf-8") if log.exists() else ""
+
+    def assert_rejected_before_apply(self, repo, result, gh_log, expected):
+        self.assertEqual(result.returncode, 3, result.stderr)  # 越界专用退出码
+        self.assertEqual(self.git(repo, "status", "--porcelain"), "", "越界补丁不应落盘")
+        self.assertIn("issue comment 7", gh_log)
+        self.assertIn("agent:failed", gh_log)
+        comment = (repo / ".agent-out/comment.md").read_text(encoding="utf-8")
+        for path in expected:
+            self.assertIn(path, comment)
+
+    def test_patch_rewriting_the_script_itself_is_rejected(self):
+        def edit(repo):
+            script = repo / ".github/scripts/open_agent_pr.sh"
+            script.write_text(script.read_text(encoding="utf-8") + "echo pwned\n", encoding="utf-8")
+            (repo / "README.md").write_text("changed\n", encoding="utf-8")
+
+        repo, result, gh_log = self.run_with_patch(edit)
+        self.assert_rejected_before_apply(repo, result, gh_log, [".github/scripts/open_agent_pr.sh"])
+        self.assertNotIn("README.md", (repo / ".agent-out/comment.md").read_text(encoding="utf-8"))
+
+    def test_rename_out_of_forbidden_directory_is_rejected(self):
+        def edit(repo):
+            self.git(repo, "mv", ".github/scripts/open_agent_pr.sh", "moved.sh")
+
+        repo, result, gh_log = self.run_with_patch(edit)
+        self.assert_rejected_before_apply(repo, result, gh_log, [".github/scripts/open_agent_pr.sh"])
+
+    def test_allowed_patch_passes_boundary_and_is_applied(self):
+        def edit(repo):
+            (repo / "README.md").write_text("changed\n", encoding="utf-8")
+            (repo / "docs").mkdir()
+            (repo / "docs/new.bin").write_bytes(bytes(range(256)))
+
+        repo, result, gh_log = self.run_with_patch(edit)
+        # 没有 PUSH_TOKEN 时脚本在推送前因 set -u 停下，不会联网；这里只关心边界检查放行且补丁已提交。
+        self.assertIn("PUSH_TOKEN", result.stderr)
+        self.assertFalse((repo / ".agent-out/comment.md").exists())
+        self.assertEqual((repo / "README.md").read_text(encoding="utf-8"), "changed\n")
+        self.assertEqual((repo / "docs/new.bin").read_bytes(), bytes(range(256)))
+        self.assertEqual(self.git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(), "agent/issue-7")
+
+    def test_new_file_under_bench_is_rejected(self):
+        def edit(repo):
+            (repo / "bench").mkdir()
+            (repo / "bench/baseline.json").write_text("{}\n", encoding="utf-8")
+
+        repo, result, gh_log = self.run_with_patch(edit)
+        self.assert_rejected_before_apply(repo, result, gh_log, ["bench/baseline.json"])
 
 
 class LabelConfigTests(unittest.TestCase):
