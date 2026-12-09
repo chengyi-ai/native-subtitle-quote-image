@@ -160,7 +160,7 @@ GITHUB_TOKEN=... python scripts/submit_feedback.py \
   | `agent-implement.yml` | `implement`：可编辑文件、运行 Python，改完在同一 job 跑校验与测试 | 相对起点提交的 `git diff --binary` 补丁、PR 标题/说明、测试日志 | `publish`：`git apply` 补丁后由 `open_agent_pr.sh` 检查改动边界、提交、推送、建 PR，不运行补丁里的任何代码 |
 
 - **评估 Agent 没有执行权**：只有 Read / Glob / Grep / Write，不能运行命令，也没有 GitHub 写权限；标签和评论由 `apply_triage.py` 根据 JSON 结论写入，并用正则过滤疑似凭据（`apply` job 里没有 Anthropic 密钥，也就不存在“按值遮蔽”）。
-- **编码 Agent 不能提交和推送**：checkout 不保留凭据，所在 job 的 token 只读，拿不到 `AGENT_GITHUB_TOKEN`。改动 `.github/`、`.codex-plugin/` 或 `VERSION` 会在 `publish` 里被拒绝；`git apply` 本身拒绝写入 `.git/` 和穿过符号链接的路径。
+- **编码 Agent 不能提交和推送**：checkout 不保留凭据，所在 job 的 token 只读，拿不到 `AGENT_GITHUB_TOKEN`。改动 `.github/`、`.codex-plugin/` 或 `VERSION` 的补丁会在 `publish` 里被拒绝：先把补丁应用到临时索引、按 `--no-renames` 列出新旧两侧路径检查，通过后才写入工作区，应用后再复查一次；`open_agent_pr.sh` 从仓库外的副本运行，补丁改不到正在执行的脚本；`git apply` 本身拒绝写入 `.git/` 和穿过符号链接的路径。
 - **残余风险**：
   - 编码 Agent 有 `Bash(python:*)`，在自己的 job 里可能读到 Anthropic 凭据和只读的 `GITHUB_TOKEN`；后者在 job 结束后失效，前者需要定期轮换，并只给 Agent 专用的 key。
   - `implement` job 里的测试结果（决定 PR 是否为草稿）可被 Agent 伪造，只作参考；真正的门槛是 PR 上的 Validate CI 和维护者审查。

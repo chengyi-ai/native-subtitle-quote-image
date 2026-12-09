@@ -195,7 +195,10 @@ jobs:
           USING_FALLBACK_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN == '' }}
           BASE_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
           TESTS_OK: ${{ needs.implement.outputs.tests_ok }}
-        run: .github/scripts/open_agent_pr.sh "$ISSUE"
+        # 从仓库外的副本运行：补丁会改动工作区，不能让 bash 继续从可能被改写的文件里读命令。
+        run: |
+          cp .github/scripts/open_agent_pr.sh "$RUNNER_TEMP/open_agent_pr.sh"
+          bash "$RUNNER_TEMP/open_agent_pr.sh" "$ISSUE"
 
   report:
     # 失败、超时和取消都要上报，否则 issue 会一直留着 agent:in-progress。

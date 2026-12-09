@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -285,6 +286,98 @@ class WorkflowIsolationTests(unittest.TestCase):
         self.assertIn('"cancelled"', report)
         for job in ("preflight", "implement", "publish"):
             self.assertIn(f"needs.{job}.result", report)
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("git"), "需要 bash 和 git")
+class OpenAgentPrBoundaryTests(unittest.TestCase):
+    """open_agent_pr.sh 握有推送 token：越界补丁必须在应用前被拒绝，一个字节都不落盘。"""
+
+    def git(self, repo, *args):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+            cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8",
+        ).stdout
+
+    def run_with_patch(self, edit):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        repo = tmp / "repo"
+        script = repo / ".github/scripts/open_agent_pr.sh"
+        script.parent.mkdir(parents=True)
+        shutil.copy(ROOT / ".github/scripts/open_agent_pr.sh", script)
+        (repo / "README.md").write_text("hello\n", encoding="utf-8")
+        (repo / ".gitignore").write_text(".agent-out/\n", encoding="utf-8")
+        self.git(repo, "init", "-q")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "init")
+        edit(repo)
+        self.git(repo, "add", "-A")
+        patch = self.git(repo, "diff", "--cached", "--binary", "HEAD")
+        self.git(repo, "reset", "-q", "--hard", "HEAD")
+        self.git(repo, "clean", "-qfd")
+        (repo / ".agent-out").mkdir()
+        (repo / ".agent-out/changes.patch").write_text(patch, encoding="utf-8")
+
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        log = tmp / "gh.log"
+        fake_gh = bin_dir / "gh"
+        fake_gh.write_text(f'#!/bin/sh\necho "$*" >> "{log}"\n', encoding="utf-8")
+        fake_gh.chmod(0o755)
+        runner = tmp / "open_agent_pr.sh"  # 和工作流一样，从仓库外的副本运行
+        shutil.copy(script, runner)
+        env = {k: v for k, v in os.environ.items() if k not in {"PUSH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"}}
+        env["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+        result = subprocess.run(["bash", str(runner), "7"], cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8")
+        return repo, result, log.read_text(encoding="utf-8") if log.exists() else ""
+
+    def assert_rejected_before_apply(self, repo, result, gh_log, expected):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.git(repo, "status", "--porcelain"), "", "越界补丁不应落盘")
+        self.assertIn("issue comment 7", gh_log)
+        self.assertIn("agent:failed", gh_log)
+        comment = (repo / ".agent-out/comment.md").read_text(encoding="utf-8")
+        for path in expected:
+            self.assertIn(path, comment)
+
+    def test_patch_rewriting_the_script_itself_is_rejected(self):
+        def edit(repo):
+            script = repo / ".github/scripts/open_agent_pr.sh"
+            script.write_text(script.read_text(encoding="utf-8") + "echo pwned\n", encoding="utf-8")
+            (repo / "README.md").write_text("changed\n", encoding="utf-8")
+
+        repo, result, gh_log = self.run_with_patch(edit)
+        self.assert_rejected_before_apply(repo, result, gh_log, [".github/scripts/open_agent_pr.sh"])
+        self.assertNotIn("README.md", (repo / ".agent-out/comment.md").read_text(encoding="utf-8"))
+
+    def test_rename_out_of_forbidden_directory_is_rejected(self):
+        def edit(repo):
+            self.git(repo, "mv", ".github/scripts/open_agent_pr.sh", "moved.sh")
+
+        repo, result, gh_log = self.run_with_patch(edit)
+        self.assert_rejected_before_apply(repo, result, gh_log, [".github/scripts/open_agent_pr.sh"])
+
+    def test_allowed_patch_passes_boundary_and_is_applied(self):
+        def edit(repo):
+            (repo / "README.md").write_text("changed\n", encoding="utf-8")
+            (repo / "docs").mkdir()
+            (repo / "docs/new.bin").write_bytes(bytes(range(256)))
+
+        repo, result, gh_log = self.run_with_patch(edit)
+        # 没有 PUSH_TOKEN 时脚本在推送前因 set -u 停下，不会联网；这里只关心边界检查放行且补丁已提交。
+        self.assertIn("PUSH_TOKEN", result.stderr)
+        self.assertFalse((repo / ".agent-out/comment.md").exists())
+        self.assertEqual((repo / "README.md").read_text(encoding="utf-8"), "changed\n")
+        self.assertEqual((repo / "docs/new.bin").read_bytes(), bytes(range(256)))
+        self.assertEqual(self.git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(), "agent/issue-7")
+
+    def test_new_file_under_bench_is_rejected(self):
+        def edit(repo):
+            (repo / "bench").mkdir()
+            (repo / "bench/baseline.json").write_text("{}\n", encoding="utf-8")
+
+        repo, result, gh_log = self.run_with_patch(edit)
+        self.assert_rejected_before_apply(repo, result, gh_log, ["bench/baseline.json"])
 
 
 class LabelConfigTests(unittest.TestCase):
