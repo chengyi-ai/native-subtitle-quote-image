@@ -12,6 +12,7 @@
 """
 
 import argparse
+import io
 import json
 import re
 import shutil
@@ -50,6 +51,10 @@ SCRIPT_LINES = [
 ]
 # 每个场景得分低于基线超过这个值就算退步；吸收不同 FFmpeg / x264 版本带来的抖动。
 TOLERANCE = 0.03
+# 实际 / 理想 的比值在 ±NOISE 以内视为测量噪声（非整数倍缩放的亚像素相位、编码差异），不扣分。
+NOISE = 0.03
+# 与 native_subtitle_stitch.py 保存成品时的 JPEG 质量一致。
+OUTPUT_JPEG_QUALITY = 93
 # 退步用专门的退出码，和脚本崩溃（缺 ffmpeg、缺字体等，退出码 1）区分开。
 EXIT_REGRESSED = 3
 # 单个指标比基线低超过这个值也算退步：场景得分是指标均值，只看均值会把单项明显下降稀释掉。
@@ -167,10 +172,6 @@ def white_pixels(image):
     return sum(gray.point(lambda v: 255 if v >= WHITE_LEVEL else 0).histogram()[255:])
 
 
-def edge_strength(image):
-    return ImageStat.Stat(image.convert("L").filter(ImageFilter.FIND_EDGES)).mean[0]
-
-
 def segment_at(truth, seconds):
     for segment in truth["segments"]:
         if segment["start"] <= seconds < segment["end"]:
@@ -233,7 +234,7 @@ def subtitle_runs(image, min_pixels=3, max_gap=3):
 
 
 def ideal_area(truth, segment, scale):
-    """源帧字幕区按同样缩放、用 LANCZOS 理想重采样后的图像。
+    """源帧字幕区按同样缩放、用 LANCZOS 理想重采样并按输出格式编码后的图像。
 
     缩小本身会让细笔画变暗、变软；以理想缩放为参照，只惩罚超出必要的损失（裁切、多次重采样、过度压缩）。
     """
@@ -244,21 +245,47 @@ def ideal_area(truth, segment, scale):
     if abs(scale - 1.0) > 1e-3:
         size = (max(1, round(area.width * scale)), max(1, round(area.height * scale)))
         area = area.resize(size, Image.Resampling.LANCZOS)
-    return area
+    # 渲染器以 JPEG（quality=93, subsampling=0）输出；参照也走同样的编码，
+    # 否则 JPEG 在文字边缘的振铃会被算成“渲染缺陷”，让放大场景长期偏低分。
+    buffer = io.BytesIO()
+    area.save(buffer, "JPEG", quality=OUTPUT_JPEG_QUALITY, subsampling=0)
+    buffer.seek(0)
+    with Image.open(buffer) as encoded:
+        return encoded.convert("RGB")
 
 
-def text_crop(image, run):
-    """把字幕带裁到白色文字的外接框，用来比较文字边缘锐度。"""
-    band = image.crop((0, run[0], image.width, run[1]))
-    box = band.convert("L").point(lambda v: 255 if v >= WHITE_LEVEL else 0).getbbox()
-    return band.crop(box) if box else band
+def ink_image(image):
+    """字幕“墨”图：亮度高出背景上限的部分。背景、黑边、描边都为 0，只剩白色文字及其抗锯齿过渡。"""
+    return image.convert("L").point(lambda v: max(0, v - BACKGROUND_MAX))
+
+
+def ink(image):
+    """墨量：墨图亮度总和。重采样大体守恒亮度，所以它对亚像素位置不敏感，
+    不像“数超过阈值的像素”那样在非整数倍缩放时逐行跳动。"""
+    return ImageStat.Stat(ink_image(image)).sum[0]
+
+
+def ink_edges(image):
+    """墨图的边缘总量：文字越锐利越大，模糊、多次重采样、过度压缩都会让它变小。"""
+    return ImageStat.Stat(ink_image(image).filter(ImageFilter.FIND_EDGES)).sum[0]
+
+
+def score_ratio(ratio, symmetric=True):
+    """把“实际 / 理想”映射成 0–1 分：±NOISE 以内视为测量噪声不扣分，超出部分按 2 倍扣。
+
+    symmetric=False 时只惩罚不足（清晰度高于理想不算问题）。
+    """
+    gap = abs(1.0 - ratio) if symmetric else max(0.0, 1.0 - ratio)
+    return clamp(1.0 - max(0.0, gap - NOISE) * 2)
 
 
 def score_subtitles(image, times, truth):
     """原生模式：每个时间点的字幕都应完整、清楚地出现。
 
     缩放倍数由输出字幕宽度与源帧同一方法测得的字幕宽度之比估出，所以裁边、留黑边都不影响判断。
-    完整度：字幕像素数 / 理想缩放后的字幕像素数；清晰度：文字区边缘强度 / 理想缩放后的边缘强度。
+    对每条字幕，把输出中的字幕带与“源帧按同倍数 LANCZOS 缩放并同样 JPEG 编码”的理想参照比较：
+    完整度看墨量之比（缺字、被裁会变小，叠加了别的白色内容会变大）；
+    清晰度看墨图边缘总量之比（只惩罚不足）。两者都取最差的一条。
     返回 dict(integrity, sharpness, ratio, scale)；字幕条数对不上时 scale 为 None。
     """
     runs = subtitle_runs(image)
@@ -268,20 +295,20 @@ def score_subtitles(image, times, truth):
     # 用字幕宽度估缩放：宽度有几百像素，比十几像素的高度精确得多；取中位数，个别被裁的不影响。
     scales = sorted(run[3] / s["run_width"] for run, s in zip(runs, segments))
     scale = scales[len(scales) // 2]
+    # 参照多取了上下各 4 个源像素，输出带也按同样的余量放宽，免得抗锯齿边缘被切掉。
+    pad = max(2, round(4 * scale))
     ratios, sharp = [], []
     for run, segment in zip(runs, segments):
         ideal = ideal_area(truth, segment, scale)
-        ideal_runs = subtitle_runs(ideal)
-        ratios.append(run[2] / max(1, sum(r[2] for r in ideal_runs)))
-        if ideal_runs:
-            expected = edge_strength(text_crop(ideal, ideal_runs[-1]))
-            sharp.append(edge_strength(text_crop(image, run)) / expected if expected else 0.0)
+        band = image.crop((0, max(0, run[0] - pad), image.width, min(image.height, run[1] + pad)))
+        ratios.append(ink(band) / max(1.0, ink(ideal)))
+        sharp.append(ink_edges(band) / max(1.0, ink_edges(ideal)))
     worst = max(ratios, key=lambda r: abs(1.0 - r))
-    integrity = clamp(1.0 - abs(1.0 - worst) * 2)
+    integrity = score_ratio(worst)
     if touches_side(image):
         integrity = min(integrity, 0.5)
-    sharpness = clamp(min(sharp)) if sharp else 0.0
-    return {"integrity": integrity, "sharpness": sharpness, "ratio": worst, "scale": scale}
+    return {"integrity": integrity, "sharpness": score_ratio(min(sharp), symmetric=False),
+            "ratio": worst, "scale": scale}
 
 
 # ---------------------------------------------------------------- 运行
@@ -361,9 +388,9 @@ def run_scenario(scenario, fixtures, work_dir):
         else:
             record["subtitle_scale"] = round(result["scale"], 3)
             if result["integrity"] < 0.9:
-                record["notes"].append(f"最差一条字幕像素比 {result['ratio']:.2f}，原生字幕可能被裁切")
+                record["notes"].append(f"最差一条字幕墨量比 {result['ratio']:.2f}，原生字幕可能被裁切、缺失或被覆盖")
             if result["sharpness"] < 0.9:
-                record["notes"].append(f"字幕边缘强度只有理想缩放的 {result['sharpness']:.0%}，可能多次重采样或压缩过度")
+                record["notes"].append(f"字幕清晰度得分 {result['sharpness']:.2f}，文字边缘弱于理想缩放，可能多次重采样或压缩过度")
     else:
         metrics["text_inside_frame"] = 0.0 if touches_side(image) else 1.0
         if metrics["text_inside_frame"] < 1:

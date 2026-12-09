@@ -8,7 +8,7 @@ from io import StringIO
 from pathlib import Path
 from unittest import mock
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,12 +114,60 @@ class MetricTests(unittest.TestCase):
         ImageDraw.Draw(image).rectangle([0, 10, 50, 20], fill=(255, 255, 255))
         self.assertTrue(BENCH.touches_side(image))
 
+    def test_reference_uses_renderer_jpeg_quality(self):
+        renderer = (ROOT / "skills/native-subtitle-quote-image/scripts/native_subtitle_stitch.py").read_text(encoding="utf-8")
+        self.assertIn(f"canvas.save(out_path, quality={BENCH.OUTPUT_JPEG_QUALITY}, subsampling=0)", renderer)
+
     def test_fixed_geometry_checks_ratio_and_width(self):
         truth = {"width": 640, "height": 360}
         spec = {"layout": "fixed", "aspect": [3, 4], "width": 720}
         self.assertEqual(BENCH.score_geometry(Image.new("RGB", (720, 960)), spec, truth), 1.0)
         self.assertEqual(BENCH.score_geometry(Image.new("RGB", (720, 900)), spec, truth), 0.0)
         self.assertEqual(BENCH.score_geometry(Image.new("RGB", (640, 900)), {"layout": "natural"}, truth), 1.0)
+
+
+class InkMetricTests(unittest.TestCase):
+    """墨量 / 墨图边缘：对亚像素缩放稳定，对缺字、模糊敏感。"""
+
+    @staticmethod
+    def subtitle(x=20, size=(480, 60)):
+        image = Image.new("RGB", size, (60, 70, 80))
+        ImageDraw.Draw(image).text((x, 12), "Native subtitle 42", font=BENCH.subtitle_font(30),
+                                   fill=(255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0))
+        return image
+
+    def test_subpixel_phase_is_within_noise(self):
+        # 同一倍数下，文字落在不同的亚像素相位：基准拿理想参照比较时容忍的正是这种差异。
+        scale = 1.124
+        renders = []
+        for x in (20, 21, 22, 23):
+            source = self.subtitle(x)
+            renders.append(source.resize((round(source.width * scale), round(source.height * scale)),
+                                         Image.LANCZOS))
+        for measure in (BENCH.ink, BENCH.ink_edges):
+            values = [measure(r) for r in renders]
+            for value in values[1:]:
+                self.assertAlmostEqual(value / values[0], 1.0, delta=BENCH.NOISE)
+
+    def test_missing_half_of_text_drops_ink(self):
+        source = self.subtitle()
+        cut = source.copy()
+        ImageDraw.Draw(cut).rectangle((0, 0, cut.width // 2, cut.height), fill=(60, 70, 80))
+        ratio = BENCH.ink(cut) / BENCH.ink(source)
+        self.assertLess(BENCH.score_ratio(ratio), 0.5)
+
+    def test_blur_drops_sharpness(self):
+        source = self.subtitle()
+        blurred = source.filter(ImageFilter.GaussianBlur(1.2))
+        sharp = BENCH.ink_edges(blurred) / BENCH.ink_edges(source)
+        self.assertLess(BENCH.score_ratio(sharp, symmetric=False), 0.8)
+
+    def test_score_ratio_dead_zone(self):
+        self.assertEqual(BENCH.score_ratio(1.0 + BENCH.NOISE), 1.0)
+        self.assertEqual(BENCH.score_ratio(1.0 - BENCH.NOISE), 1.0)
+        self.assertAlmostEqual(BENCH.score_ratio(1.13), 0.8)
+        self.assertEqual(BENCH.score_ratio(1.5, symmetric=False), 1.0)
+        self.assertAlmostEqual(BENCH.score_ratio(0.87, symmetric=False), 0.8)
 
 
 class ExitCodeTests(unittest.TestCase):

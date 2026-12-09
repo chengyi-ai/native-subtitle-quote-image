@@ -1,54 +1,54 @@
 {
-  "score": 0.9828,
+  "score": 0.9994,
   "scenarios": [
     {
       "id": "native-natural",
       "passed": true,
-      "score": 0.9952,
+      "score": 1.0,
       "metrics": {
         "geometry": 1.0,
-        "subtitle_integrity": 0.9959,
-        "subtitle_sharpness": 0.9897
+        "subtitle_integrity": 1.0,
+        "subtitle_sharpness": 1.0
       }
     },
     {
       "id": "native-fixed-crop",
       "passed": true,
-      "score": 0.9705,
+      "score": 1.0,
       "metrics": {
         "geometry": 1.0,
-        "subtitle_integrity": 0.9364,
-        "subtitle_sharpness": 0.9751
+        "subtitle_integrity": 1.0,
+        "subtitle_sharpness": 1.0
       }
     },
     {
       "id": "native-fixed-pad",
       "passed": true,
-      "score": 0.9028,
+      "score": 0.9947,
       "metrics": {
         "geometry": 1.0,
-        "subtitle_integrity": 0.816,
-        "subtitle_sharpness": 0.8924
+        "subtitle_integrity": 0.9841,
+        "subtitle_sharpness": 1.0
       }
     },
     {
       "id": "native-portrait",
       "passed": true,
-      "score": 0.9815,
+      "score": 1.0,
       "metrics": {
         "geometry": 1.0,
-        "subtitle_integrity": 0.96,
-        "subtitle_sharpness": 0.9844
+        "subtitle_integrity": 1.0,
+        "subtitle_sharpness": 1.0
       }
     },
     {
       "id": "native-seven-frames",
       "passed": true,
-      "score": 0.9952,
+      "score": 1.0,
       "metrics": {
         "geometry": 1.0,
-        "subtitle_integrity": 0.9959,
-        "subtitle_sharpness": 0.9897
+        "subtitle_integrity": 1.0,
+        "subtitle_sharpness": 1.0
       }
     },
     {
