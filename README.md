@@ -267,7 +267,7 @@ python3 skills/native-subtitle-quote-image/scripts/native_subtitle_stitch.py ren
 
 **横屏视频出 3:4 少留黑边（v2.3.0）**：原生 `render` 的固定画布默认 `--fit crop`：先自动识别每句字幕的左右边界，再对整张拼图统一裁去两侧，最多裁到字幕安全边界，剩余差额才留黑边。所有字幕仍是同一缩放倍数；任何一句识别不到字幕边界时不裁切，退回整图留边。人物偏左或偏右时，用 `--crop-center 0.4` 这类数值移动裁切窗口，窗口始终包含全部字幕。想要 v2.2.2 的纯留边效果，加 `--fit pad`。裁切后仍要逐张检查字幕两端是否完整。
 
-**竖屏（9:16）视频**：默认 `natural` 布局保留源宽度、按内容计算高度，对竖屏同样适用，通常无需额外参数；不要对竖屏强行指定 `--aspect 3:4`，否则会触发两侧裁切或留边。竖屏字幕位置可能与默认 `--band-top 0.78` / `--band-bottom 0.96` 不符，先用 `band` 子命令预览再调参。
+**竖屏（9:16）视频**：原生字幕模式默认的 `natural` 布局保留源宽度、按内容计算高度，对竖屏同样适用，通常无需额外参数；不要强行指定 `--aspect 3:4`，竖屏比 3:4 更窄，只会在两侧留黑边。字幕位置可能与默认 `--band-top 0.78` / `--band-bottom 0.96` 不符，先用 `band` 子命令预览再调参。脚本字幕模式的 `render-script` 默认是固定 3:4 布局，要保留竖屏原比例时显式加 `--layout natural`，并用 `--frame-top` / `--frame-bottom` 调整裁切。
 
 <details>
 <summary><code>script.json</code> 的格式</summary>
