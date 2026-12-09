@@ -164,6 +164,7 @@ GITHUB_TOKEN=... python scripts/submit_feedback.py \
 - **残余风险**：
   - 编码 Agent 有 `Bash(python:*)`，在自己的 job 里可能读到 Anthropic 凭据和只读的 `GITHUB_TOKEN`；后者在 job 结束后失效，前者需要定期轮换，并只给 Agent 专用的 key。
   - `implement` job 里的测试结果（决定 PR 是否为草稿）可被 Agent 伪造，只作参考；真正的门槛是 PR 上的 Validate CI 和维护者审查。
+  - `implement` job 在 Agent 之后打包补丁时，会在 Agent 改过的 `.git` 里运行 `git add -A` / `git diff`，Agent 可以借 `.git/config`（如 `core.fsmonitor`）让这一步执行它控制的代码。这一步与 Agent 同在只读 job 里，能拿到的权限和 Agent 本身相同；它能伪造的只有补丁内容，而补丁照样要过 `publish` 的路径检查和 PR 审查。
   - 补丁可能修改 `.gitignore`、测试或任意 Skill 代码，这些都会出现在 PR diff 里，由维护者审查把关。
 - **外部用户提的 issue 不会自动编码**，必须维护者加 `agent:implement`。
 - **fork 来的 PR 不跑 Agent Review**（拿不到密钥），由维护者手动 `@claude` 或审查。
