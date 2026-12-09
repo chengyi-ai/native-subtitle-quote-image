@@ -218,7 +218,8 @@ class WorkflowIsolationTests(unittest.TestCase):
 
     def test_job_splitter_sees_every_job(self):
         self.assertEqual(
-            set(workflow_jobs(".github/workflows/agent-triage.yml")), {"preflight", "assess", "apply", "implement"}
+            set(workflow_jobs(".github/workflows/agent-triage.yml")),
+            {"preflight", "assess", "apply", "report", "implement"},
         )
         self.assertEqual(
             set(workflow_jobs(".github/workflows/agent-implement.yml")),
@@ -266,6 +267,17 @@ class WorkflowIsolationTests(unittest.TestCase):
         script = (ROOT / ".github/scripts/open_agent_pr.sh").read_text(encoding="utf-8")
         self.assertNotIn("python", script)
         self.assertIn("git apply", script)
+
+    def test_triage_report_covers_failed_and_cancelled_runs(self):
+        report = workflow_jobs(".github/workflows/agent-triage.yml")["report"]
+        self.assertIn("always()", report)
+        self.assertIn('"cancelled"', report)
+        for job in ("assess", "apply"):
+            self.assertIn(f"needs.{job}.result", report)
+        self.assertIn("issues: write", report)
+        # 上报 job 只发固定文案，不碰 Agent 产出，也不需要 Agent 凭据。
+        for marker in ("download-artifact", "checkout", AGENT_ACTION, *ANTHROPIC_SECRETS):
+            self.assertNotIn(marker, report)
 
     def test_implement_report_covers_cancelled_runs(self):
         report = workflow_jobs(".github/workflows/agent-implement.yml")["report"]

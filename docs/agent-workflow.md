@@ -115,6 +115,7 @@ GITHUB_TOKEN=... python scripts/submit_feedback.py \
 | 想做什么 | 怎么做 |
 |---|---|
 | 重新评估某个 issue | 在 issue 下评论 `/triage` |
+| 评估流程中止（Agent 没写出结论、超时或被取消） | 工作流会在 issue 下留言并补回 `needs-triage`；看运行日志后评论 `/triage` 重试 |
 | 让 Agent 实现某个 issue | 加 `agent:implement` 标签 |
 | 让 Agent 按审查意见修改 PR | 在 PR 下评论 `@claude 请按上面的意见修改` |
 | Agent 报 “not permitted to create or approve pull requests” | 按「一次性配置」第 2 步打开开关，再给 issue 重新加 `agent:implement` |

@@ -158,6 +158,29 @@ jobs:
             --source "$SOURCE" \
             --auto-implement "$AUTO_IMPLEMENT"
 
+  report:
+    # 评估失败、超时或取消时在 issue 上留言，并补回 needs-triage（apply 成功时会把它摘掉），
+    # 方便维护者筛出没评估完的 issue。这里不读取任何 Agent 产出，只用固定文案。
+    needs: [preflight, assess, apply]
+    if: >-
+      always() &&
+      needs.preflight.outputs.ready == 'true' &&
+      (contains(fromJSON('["failure", "cancelled"]'), needs.assess.result) ||
+       contains(fromJSON('["failure", "cancelled"]'), needs.apply.result))
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ISSUE: ${{ inputs.issue_number || github.event.issue.number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Report failure
+        run: |
+          gh issue edit "$ISSUE" --add-label needs-triage || true
+          gh issue comment "$ISSUE" --body "🤖 Agent 评估流程异常中止，详见 ${RUN_URL}。维护者可在 issue 下评论 \`/triage\` 重新评估。" || true
+
   implement:
     needs: apply
     if: needs.apply.outputs.implement == 'true'
