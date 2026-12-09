@@ -266,6 +266,8 @@ python3 skills/native-subtitle-quote-image/scripts/native_subtitle_stitch.py ren
 
 **Fewer black bars for wide video in 3:4 (v2.3.0)**: the native fixed canvas now defaults to `--fit crop`. The renderer detects the left and right edges of every subtitle, crops both sides of the whole collage uniformly up to the subtitle safety margin, and pads only what remains. All subtitles keep one scale factor. If any subtitle's edges cannot be detected, nothing is cropped and the collage is padded as before. When the speaker sits off-center, shift the crop window with a value such as `--crop-center 0.4`; the window always keeps every subtitle. Use `--fit pad` for the v2.2.2 padding-only result. Still inspect both ends of every subtitle after cropping.
 
+**Portrait (9:16) videos**: in native subtitle mode, the default `natural` layout keeps the source width and computes height from the content, so it works for portrait video too and usually needs no extra flags. Do not force `--aspect 3:4`: portrait video is narrower than 3:4, so it only adds black bars on both sides. Subtitle position may differ from the default `--band-top 0.78` / `--band-bottom 0.96`, so preview with the `band` subcommand before tuning. In scripted subtitle mode, `render-script` defaults to a fixed 3:4 layout; to keep the portrait aspect ratio, pass `--layout natural` explicitly and adjust cropping with `--frame-top` / `--frame-bottom`.
+
 <details>
 <summary><code>script.json</code> format</summary>
 

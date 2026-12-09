@@ -128,6 +128,13 @@ python3 "<SKILL_DIR>/scripts/native_subtitle_stitch.py" render-script VIDEO \
 
 上例 `0.72` 只是裁切示例，不是所有视频的默认值。
 
+### 竖屏视频
+
+竖屏（9:16）比 3:4 更窄，放进固定 3:4 画布时主要是两侧留黑边。两种模式的默认布局不同：
+
+- 原生字幕模式：`render` 默认 `natural` 布局（保留源宽度、按内容计算高度），竖屏同样适用，通常不需要额外参数；不要强行指定 `--aspect 3:4`。字幕位置可能与默认 `--band-top 0.78` / `--band-bottom 0.96` 不符，先用 `band` 子命令预览，再调整这两个参数。
+- 脚本字幕模式：`render-script` 默认是固定 3:4 布局（1440×1920）。需要保留竖屏原比例时显式加 `--layout natural`，用 `--frame-top` / `--frame-bottom` 裁去不需要的源画面区域，用 `--band-center` 调整字幕条采样位置；`--band-top` / `--band-bottom` 不适用于脚本模式。
+
 ## 共同前半流程
 
 ### 1. 检查来源与字幕类型
