@@ -59,6 +59,27 @@ def input_file(value, label):
     return path
 
 
+def output_image(value):
+    """取帧前确认 --out 能存成图片，免得处理完才在保存时崩溃。"""
+    path = Path(value).expanduser().resolve()
+    if path.is_dir():
+        raise SystemExit(f"--out 必须是图片文件，不能是目录: {path}")
+    if Image.registered_extensions().get(path.suffix.lower()) not in Image.SAVE:
+        raise SystemExit(f"--out 需要带图片扩展名，例如 .jpg 或 .png: {path}")
+    return path
+
+
+def read_json(path, label):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError:
+        raise SystemExit(f"{label} 不是 UTF-8 编码，请另存为 UTF-8 后重试: {path}") from None
+    except json.JSONDecodeError as exc:
+        raise SystemExit(
+            f"{label} JSON 格式错误（第 {exc.lineno} 行第 {exc.colno} 列）: {exc.msg}"
+        ) from None
+
+
 def video_metadata(path):
     proc = subprocess.run(
         [FFMPEG, "-hide_banner", "-i", str(path)],
@@ -1013,7 +1034,7 @@ def command_band(args):
     timestamp = validate_time(args.time, "--time")
     if timestamp >= duration:
         raise SystemExit(f"--time 必须小于视频时长 {duration:.2f}s")
-    out_path = Path(args.out).expanduser().resolve()
+    out_path = output_image(args.out)
     refuse_existing([out_path], args.overwrite)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     frame = grab_frame(video, timestamp)
@@ -1106,7 +1127,7 @@ def command_sample(args):
         raise SystemExit("--columns 必须为正整数")
     if args.thumb_width < 120:
         raise SystemExit("--thumb-width 不能小于 120")
-    out_path = Path(args.out).expanduser().resolve()
+    out_path = output_image(args.out)
     refuse_existing([out_path], args.overwrite)
     sample_contact_sheet(
         video, times, out_path, (width, height), args.columns, args.thumb_width
@@ -1118,13 +1139,7 @@ def command_sample(args):
 def command_render(args):
     video = input_file(args.video, "视频")
     manifest_path = input_file(args.manifest, "manifest")
-    try:
-        with manifest_path.open(encoding="utf-8") as handle:
-            data = json.load(handle)
-    except json.JSONDecodeError as exc:
-        raise SystemExit(
-            f"manifest JSON 格式错误（第 {exc.lineno} 行第 {exc.colno} 列）: {exc.msg}"
-        ) from None
+    data = read_json(manifest_path, "manifest")
 
     items = data.get("images") if isinstance(data, dict) else None
     if not isinstance(items, list) or not items:
@@ -1220,13 +1235,7 @@ def command_render_script(args):
     video = input_file(args.video, "视频")
     script_path = input_file(args.script, "台词脚本")
     _, _, duration = video_metadata(video)
-    try:
-        data = json.loads(script_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise SystemExit(
-            f"台词脚本 JSON 格式错误（第 {exc.lineno} 行第 {exc.colno} 列）: "
-            f"{exc.msg}"
-        ) from None
+    data = read_json(script_path, "台词脚本")
     lines = normalize_script_lines(data, duration, args.speaker_prefix)
     apply_speaker_prefix(lines, args.speaker_prefix)
     apply_emphasis(lines, args.emphasize_line)
@@ -1235,7 +1244,7 @@ def command_render_script(args):
     if args.six_line_card:
         if len(lines) != 6:
             raise SystemExit("--six-line-card 需要恰好 6 句已核对台词")
-    out_path = Path(args.out).expanduser().resolve()
+    out_path = output_image(args.out)
     refuse_existing([out_path], args.overwrite)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     font_path = None
