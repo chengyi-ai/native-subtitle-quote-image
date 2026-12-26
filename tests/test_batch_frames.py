@@ -1,6 +1,10 @@
 """批量取帧：结果必须与逐帧 grab_frame 完全一致，不适合批量的情况要退回逐帧。"""
+import contextlib
 import importlib.util
+import io
+import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -60,6 +64,26 @@ class BatchFrameTests(unittest.TestCase):
                     [frame.tobytes() for frame in frames],
                     [stitch.grab_frame(self.video, seconds).tobytes() for seconds in times],
                 )
+
+    def render_cards(self, folder):
+        manifest = Path(folder) / "m.json"
+        cards = [{"title": f"c{k}", "times": [1 + k * 2, 2 + k * 2, 3 + k * 2]} for k in range(4)]
+        manifest.write_text(json.dumps({"images": cards}), encoding="utf-8")
+        out = Path(folder) / "out"
+        argv = ["stitch", "render", str(self.video), "--manifest", str(manifest),
+                "--out-dir", str(out), "--allow-duplicate-frames"]
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+            stitch.main()
+        return {path.name: path.read_bytes() for path in out.glob("*.jpg")}
+
+    def test_render_output_is_the_same_without_prefetch(self):
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
+            with mock.patch.object(stitch, "grab_frame", side_effect=AssertionError("不应退回逐帧")):
+                prefetched = self.render_cards(one)
+            with mock.patch.object(stitch, "grab_batches", side_effect=lambda path, groups, *_: [None] * len(groups)):
+                single = self.render_cards(two)
+        self.assertEqual(len(prefetched), 5)
+        self.assertEqual(prefetched, single)
 
     def test_temporary_files_are_removed(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(stitch, "TMP_DIR", folder):

@@ -1399,6 +1399,9 @@ def command_render(args):
 
     keep_going = args.keep_going or args.resume
     failures = []
+    if pending:
+        # 转封装失败对每张图都一样：先处理源视频，别等进了逐张渲染的循环才中止。
+        frame_source(video)
     card_frames = prefetch_cards(video, [times for (_, _, times), _ in pending])
     for ((index, title, times), out_path), frames in zip(pending, card_frames):
         try:
