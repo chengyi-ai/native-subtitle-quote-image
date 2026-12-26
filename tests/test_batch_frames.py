@@ -30,16 +30,13 @@ class BatchFrameTests(unittest.TestCase):
         base = Path(cls.tmp.name)
         # 长 GOP、非整数帧率：最容易暴露跳转和时间戳舍入造成的错帧。
         cls.video = base / "a.mp4"
-        cls.stream = base / "a.ts"
-        for args in (
-            ["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30000/1001:d=16",
+        subprocess.run(
+            [stitch.FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30000/1001:d=16",
              "-c:v", "libx264", "-preset", "ultrafast", "-g", "300", "-bf", "2",
              "-pix_fmt", "yuv420p", str(cls.video)],
-            ["-i", str(cls.video), "-c", "copy", str(cls.stream)],
-        ):
-            subprocess.run(
-                [stitch.FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *args], check=True
-            )
+            check=True,
+        )
 
     def test_batch_matches_single_frames(self):
         times = [0.0, 1.001, 2.5, 3.0, 3.337, 5.005, 7.2054, 11.9, 12.345, 15.2]
@@ -47,12 +44,6 @@ class BatchFrameTests(unittest.TestCase):
         with mock.patch.object(stitch, "grab_frame", side_effect=AssertionError("不应退回逐帧")):
             frames = stitch.grab_frames(self.video, times)
         self.assertEqual([frame.tobytes() for frame in frames], expected)
-
-    def test_unindexed_container_is_read_frame_by_frame(self):
-        self.assertTrue(stitch.supports_batch(self.video))
-        self.assertFalse(stitch.supports_batch(self.stream))
-        with mock.patch.object(stitch, "grab_group", side_effect=AssertionError("不应批量")):
-            self.assertEqual(len(stitch.grab_frames(self.stream, [1.0, 2.0])), 2)
 
     def test_missing_frame_falls_back_to_single_error(self):
         self.assertIsNone(stitch.grab_group(self.video, [14.0, 30.0]))

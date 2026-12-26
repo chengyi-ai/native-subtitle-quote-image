@@ -46,8 +46,10 @@ FRAME_WORKERS = max(1, min(4, os.cpu_count() or 1))
 FFMPEG_SLOTS = threading.BoundedSemaphore(FRAME_WORKERS)
 # render 出多张图时，提前在后台取后面几张的画面；越多越占内存。
 PREFETCH_CARDS = 2
-# 只对带时间索引、跳转可靠的容器批量取帧（FFmpeg 报告的格式名）；TS、FLV 等仍逐帧取。
+# 只对带时间索引、跳转可靠的容器批量取帧（FFmpeg 报告的格式名）；其余逐帧取。
 BATCH_FORMATS = {"mp4", "matroska"}
+# 没有时间索引的容器：FFmpeg 会跳到目标之后的关键帧，取到错误画面且不报错，须先转封装。
+UNINDEXED_FORMATS = {"mpegts", "mpeg", "flv"}
 
 
 def ffmpeg(args, context="FFmpeg 处理失败"):
@@ -140,12 +142,100 @@ def resolve_tmp_dir(value=None):
     return str(path)
 
 
+def container_formats(path):
+    """FFmpeg 识别出的容器格式名（不看扩展名）；读不出来时为空集。"""
+    try:
+        proc = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True)
+    except OSError:
+        return set()
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    match = re.search(r"^Input #0, (\S+), from ", stderr, re.M)
+    return set(match.group(1).split(",")) if match else set()
+
+
+class FrameSource:
+    """实际用来取帧的文件：带索引的视频就是原文件，TS / FLV 等是无损转封装出的临时文件。"""
+
+    def __init__(self, path, tmp_dir=None):
+        self.path = str(path)
+        self.seek_args = []
+        self.folder = None
+        formats = container_formats(path)
+        self.batch = not BATCH_FORMATS.isdisjoint(formats)
+        unindexed = sorted(UNINDEXED_FORMATS & formats)
+        if unindexed:
+            self.remux(unindexed[0], tmp_dir)
+
+    def remux(self, name, tmp_dir):
+        print(f"提示: 源视频是 {name} 容器，没有时间索引，先无损转封装再取帧", file=sys.stderr)
+        detail = ""
+        try:
+            self.folder = tempfile.TemporaryDirectory(prefix="nsqi-", dir=tmp_dir)
+            # 个别旧编码（如 FLV1）装不进 mp4，再试 mkv。保留音轨，时间轴起点才与原文件一致。
+            # mp4 的起点偏移默认只精确到毫秒，落在帧边界上会差一帧，改用 1/90000 秒。
+            for suffix, options in (("mp4", ["-movie_timescale", "90000"]), ("mkv", [])):
+                target = os.path.join(self.folder.name, f"source.{suffix}")
+                proc = subprocess.run(
+                    [
+                        FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", self.path,
+                        "-map", "0:v:0", "-map", "0:a?", "-c", "copy", *options, target,
+                    ],
+                    capture_output=True,
+                )
+                if proc.returncode == 0:
+                    self.path = target
+                    self.batch = True
+                    # 画面可能晚于文件起点：按绝对时间跳转，不要再加上新文件自己的起点。
+                    self.seek_args = ["-seek_timestamp", "1"]
+                    return
+                Path(target).unlink(missing_ok=True)
+                lines = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
+                detail = "\n".join(lines[-4:])
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+        self.close()
+        raise SystemExit(
+            f"源视频是 {name} 容器，直接取帧会错位，自动转封装又失败:\n{detail or '没有返回错误详情'}\n"
+            f"请先把它转成 mp4；若是临时目录空间不足或不可写，用 --tmp-dir 或环境变量 {TMP_DIR_ENV} 指定其他目录"
+        )
+
+    def close(self):
+        if self.folder:
+            self.folder.cleanup()
+            self.folder = None
+
+
+FRAME_SOURCES = {}
+FRAME_SOURCES_LOCK = threading.Lock()
+
+
+def frame_source(path, tmp_dir=None):
+    """同一个视频只检查、转封装一次；临时文件由 close_frame_sources 清理。"""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        key = (str(path), None, None)
+    else:
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+    with FRAME_SOURCES_LOCK:
+        if key not in FRAME_SOURCES:
+            FRAME_SOURCES[key] = FrameSource(path, tmp_dir or TMP_DIR)
+        return FRAME_SOURCES[key]
+
+
+def close_frame_sources():
+    with FRAME_SOURCES_LOCK:
+        while FRAME_SOURCES:
+            FRAME_SOURCES.popitem()[1].close()
+
+
 def grab_frame(path, seconds, tmp_dir=None):
     """先快速跳转，再精确解码 3 秒，避免长 GOP 视频错帧。"""
     seconds = validate_time(seconds)
     preseek = max(0.0, seconds - 3.0)
     offset = seconds - preseek
     tmp_dir = tmp_dir or TMP_DIR
+    source = frame_source(path, tmp_dir)
     try:
         fd, tmp = tempfile.mkstemp(suffix=".png", dir=tmp_dir)
     except OSError as exc:
@@ -158,10 +248,11 @@ def grab_frame(path, seconds, tmp_dir=None):
     try:
         ffmpeg(
             [
+                *source.seek_args,
                 "-ss",
                 f"{preseek:.3f}",
                 "-i",
-                str(path),
+                source.path,
                 "-ss",
                 f"{offset:.3f}",
                 "-frames:v",
@@ -196,26 +287,16 @@ def group_times(times):
     return groups
 
 
-def supports_batch(path):
-    """看 FFmpeg 识别出的容器格式（不看扩展名），判断能否批量取帧。"""
-    try:
-        proc = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True)
-    except OSError:
-        return False
-    stderr = proc.stderr.decode("utf-8", errors="replace")
-    match = re.search(r"^Input #0, (\S+), from ", stderr, re.M)
-    return bool(match) and not BATCH_FORMATS.isdisjoint(match.group(1).split(","))
-
-
 def grab_group(path, times, transform=None):
     """一次解码取出一组相近的帧，选帧规则与 grab_frame 相同；任何一帧没取到就返回 None。"""
     # 跳转点取整秒：时间戳换算没有舍入，选中的帧才与逐帧取帧完全一致。
     preseek = math.floor(max(0.0, times[0] - 3.0))
+    source = frame_source(path)
     try:
         with tempfile.TemporaryDirectory(prefix="nsqi-", dir=TMP_DIR) as folder:
             cmd = [
                 FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
-                "-ss", str(preseek), "-i", str(path),
+                *source.seek_args, "-ss", str(preseek), "-i", source.path,
             ]
             targets = []
             for index, seconds in enumerate(times):
@@ -243,7 +324,7 @@ def grab_group(path, times, transform=None):
 
 def grab_batches(path, groups, transform=None):
     """并行取各组画面；不能批量或没取到的组为 None。"""
-    if sum(map(len, groups)) < 2 or not supports_batch(path):
+    if sum(map(len, groups)) < 2 or not frame_source(path).batch:
         return [None] * len(groups)
     with ThreadPoolExecutor(FRAME_WORKERS) as pool:
         return list(pool.map(lambda group: grab_group(path, group, transform), groups))
@@ -1647,7 +1728,10 @@ def main():
     if hasattr(args, "tmp_dir"):
         global TMP_DIR
         TMP_DIR = resolve_tmp_dir(args.tmp_dir)
-    args.func(args)
+    try:
+        args.func(args)
+    finally:
+        close_frame_sources()
 
 
 if __name__ == "__main__":
