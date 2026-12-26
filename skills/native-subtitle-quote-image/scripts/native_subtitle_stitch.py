@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -33,6 +34,11 @@ DIFF_LEVEL = 12
 MAX_DUPLICATE_PIXEL_RATIO = 0.2
 # 抽帧临时文件目录环境变量；--tmp-dir 优先，都未设置时用系统临时目录。
 TMP_DIR_ENV = "NSQI_TMP_DIR"
+# 取帧前先多解码的秒数：索引不准或开放 GOP 的源直接跳到目标时间会取错帧，不要为提速调小。
+PREROLL_SECONDS = 3.0
+# 一次解码最多取几帧、同时跑几个 FFmpeg；乘积决定临时目录里同时存在的无压缩帧数。
+MAX_FRAMES_PER_DECODE = 6
+MAX_DECODE_WORKERS = 4
 # 由 main() 根据 --tmp-dir / 环境变量设置；None 表示系统默认。
 TMP_DIR = None
 
@@ -130,7 +136,7 @@ def resolve_tmp_dir(value=None):
 def grab_frame(path, seconds, tmp_dir=None):
     """先快速跳转，再精确解码 3 秒，避免长 GOP 视频错帧。"""
     seconds = validate_time(seconds)
-    preseek = max(0.0, seconds - 3.0)
+    preseek = max(0.0, seconds - PREROLL_SECONDS)
     offset = seconds - preseek
     tmp_dir = tmp_dir or TMP_DIR
     try:
@@ -168,13 +174,101 @@ def grab_frame(path, seconds, tmp_dir=None):
             os.unlink(tmp)
 
 
+def group_times(times):
+    """把解码窗口重叠的相邻时间点分到一组，一组只解码一次。"""
+    groups = []
+    for seconds in times:
+        if (
+            groups
+            and len(groups[-1]) < MAX_FRAMES_PER_DECODE
+            and 0 <= seconds - groups[-1][-1] <= PREROLL_SECONDS
+        ):
+            groups[-1].append(seconds)
+        else:
+            groups.append([seconds])
+    return groups
+
+
+def grab_group(path, times, transform=None):
+    """一次解码取出一组递增时间点的帧；任何异常都返回 None，由调用方逐帧重取。
+
+    选帧规则与 grab_frame 相同：每个时间点取第一个不早于它的帧。
+    """
+    preseek = round(max(0.0, times[0] - PREROLL_SECONDS), 3)
+
+    def passed(pts):
+        # 用整数 PTS 比较；直接比较浮点秒数会在时间点恰好落在帧上时错一帧。
+        return "+".join(f"gte({pts},round({t - preseek:.3f}/TB))" for t in times)
+
+    # 每跨过一个时间点选中一帧。FFmpeg 会按输出帧率补重复帧（也看单帧时长），所以把选中的帧
+    # 重排到 1000 秒一格、输出帧率 1/1000，保证低帧率源也是一帧对一帧。
+    chain = f"select='gt({passed('pts')},{passed('prev_pts')})',settb=1/1000,setpts=N*1000000"
+    try:
+        with tempfile.TemporaryDirectory(dir=TMP_DIR) as folder:
+            ffmpeg(
+                [
+                    "-ss", f"{preseek:.3f}", "-i", str(path), "-an", "-vf", chain,
+                    "-r", "1/1000", "-frames:v", str(len(times)),
+                    # 临时帧马上读回，不值得花时间压缩。
+                    "-compression_level", "0", os.path.join(folder, "%d.png"),
+                ]
+            )
+            # 两个时间点落在同一帧、或超出片尾时，帧数会对不上。
+            if len(os.listdir(folder)) != len(times):
+                return None
+            images = []
+            for index in range(1, len(times) + 1):
+                with Image.open(os.path.join(folder, f"{index}.png")) as opened:
+                    image = opened.convert("RGB")
+                images.append(transform(image) if transform else image)
+            return images
+    except (OSError, SystemExit):
+        return None
+
+
+def grab_frames(path, times, transform=None):
+    """按顺序取多帧，结果与逐个调用 grab_frame 相同，但合并重叠的解码并行执行。
+
+    transform 在取到每帧后立即执行，用来尽早把大图缩小，避免所有原尺寸帧同时占内存。
+    """
+    times = [validate_time(value) for value in times]
+    groups = group_times(times)
+    if not groups:
+        return []
+    workers = min(len(groups), MAX_DECODE_WORKERS, os.cpu_count() or 1)
+    frames = []
+    with ThreadPoolExecutor(workers) as pool:
+        futures = [pool.submit(grab_group, path, group, transform) for group in groups]
+        try:
+            for group, future in zip(groups, futures):
+                images = future.result()
+                if images is None:
+                    # 逐帧重取：要么成功，要么给出具体是哪个时间点失败。
+                    images = [grab_frame(path, seconds) for seconds in group]
+                    if transform:
+                        images = [transform(image) for image in images]
+                frames.extend(images)
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+    return frames
+
+
+def diff_thumbnail(image, width=160):
+    height = max(1, round(image.height * width / image.width))
+    return image.convert("L").resize((width, height), Image.Resampling.BILINEAR)
+
+
+def thumbnail_changed_ratio(a, b):
+    if b.size != a.size:
+        b = b.resize(a.size, Image.Resampling.BILINEAR)
+    diff = ImageChops.difference(a, b).point(lambda v: 255 if v > DIFF_LEVEL else 0)
+    return diff.histogram()[255] / (a.width * a.height)
+
+
 def changed_ratio(a, b, width=160):
     """两张图在灰度缩略图上明显变化的像素占比。"""
-    height = max(1, round(a.height * width / a.width))
-    a = a.convert("L").resize((width, height), Image.Resampling.BILINEAR)
-    b = b.convert("L").resize((width, height), Image.Resampling.BILINEAR)
-    diff = ImageChops.difference(a, b).point(lambda v: 255 if v > DIFF_LEVEL else 0)
-    return diff.histogram()[255] / (width * height)
+    return thumbnail_changed_ratio(diff_thumbnail(a, width), diff_thumbnail(b, width))
 
 
 def ensure_distinct_frames(frames, times, bands=None, ratio=None):
@@ -186,7 +280,9 @@ def ensure_distinct_frames(frames, times, bands=None, ratio=None):
     if len(frames) < 2:
         return
     ratio = DUPLICATE_PIXEL_RATIO if ratio is None else ratio
-    if all(changed_ratio(frames[0], frame) < ratio for frame in frames[1:]):
+    # 逐对比对会反复用到同一帧，缩略图只算一次。
+    frames = [diff_thumbnail(frame) for frame in frames]
+    if all(thumbnail_changed_ratio(frames[0], frame) < ratio for frame in frames[1:]):
         listed = "、".join(f"{t:.2f}s" for t in times)
         raise SystemExit(
             f"所有时间点（{listed}）取到的画面几乎相同，源视频可能是静态封面图或画面冻结。"
@@ -195,7 +291,7 @@ def ensure_distinct_frames(frames, times, bands=None, ratio=None):
     # 并非整段冻结，但单机位素材常出现“只有两三帧几乎一样”：逐对比对。
     for left in range(len(frames) - 1):
         for right in range(left + 1, len(frames)):
-            if changed_ratio(frames[left], frames[right]) < ratio:
+            if thumbnail_changed_ratio(frames[left], frames[right]) < ratio:
                 raise SystemExit(
                     f"{times[left]:.2f}s 与 {times[right]:.2f}s 的画面几乎相同（变化低于 {ratio:.1%}），"
                     "成图里会出现重复帧。请用 sample 换一个景别或机位不同的时间点；"
@@ -203,8 +299,9 @@ def ensure_distinct_frames(frames, times, bands=None, ratio=None):
                     "或用 --duplicate-ratio 调低阈值。"
                 )
     if bands:
+        bands = [diff_thumbnail(band) for band in bands]
         for index in range(1, len(bands)):
-            if changed_ratio(bands[index - 1], bands[index]) < ratio:
+            if thumbnail_changed_ratio(bands[index - 1], bands[index]) < ratio:
                 raise SystemExit(
                     f"{times[index - 1]:.2f}s 与 {times[index]:.2f}s 的字幕条几乎相同，"
                     "可能是同一句字幕重复或这段画面没有字幕。请用 sample 或 band 核对时间点；"
@@ -639,7 +736,9 @@ def subtitle_extent(band):
     gray = rgb.convert("L")
     bright = gray.point(lambda p: 255 if p >= 200 else 0)
     neutral = rgb.convert("HSV").getchannel("S").point(lambda p: 255 if p <= 70 else 0)
-    contrast = ImageChops.subtract(gray, gray.filter(ImageFilter.MinFilter(5)))
+    # 两次 3x3 最小值等于一次 5x5，但快一倍。
+    darkest = gray.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MinFilter(3))
+    contrast = ImageChops.subtract(gray, darkest)
     edged = contrast.point(lambda p: 255 if p >= 60 else 0)
     mask = ImageChops.multiply(ImageChops.multiply(bright, neutral), edged)
     # BOX 缩成一行即每列的文字像素占比。
@@ -711,7 +810,7 @@ def render_one(
     hero_zoom=1.0, strip_gap=0, hero_divider="none", duplicate_ratio=None,
 ):
     times = normalize_times(times)
-    frames = [grab_frame(video, seconds) for seconds in times]
+    frames = grab_frames(video, times)
     first = frames[0]
     first_band, _, subtitle_bottom = crop_band(first, top, bottom)
     bands = [crop_band(frame, top, bottom)[0] for frame in frames[1:]]
@@ -772,8 +871,8 @@ def scripted_render_one(
     duplicate_ratio=None,
 ):
     frames = [
-        crop_band(grab_frame(video, line["t"]), frame_top, frame_bottom)[0]
-        for line in lines
+        crop_band(frame, frame_top, frame_bottom)[0]
+        for frame in grab_frames(video, [line["t"] for line in lines])
     ]
     if check_duplicates:
         ensure_distinct_frames(
@@ -988,11 +1087,13 @@ def sample_contact_sheet(video, times, out_path, video_size, columns, thumb_widt
         (columns * thumb_width, rows * (thumb_height + label_height)),
         "#111111",
     )
-    for index, seconds in enumerate(times):
-        frame = grab_frame(video, seconds)
-        thumb = ImageOps.contain(
+    thumbs = grab_frames(
+        video, times,
+        transform=lambda frame: ImageOps.contain(
             frame, (thumb_width, thumb_height), Image.Resampling.LANCZOS
-        )
+        ),
+    )
+    for index, (seconds, thumb) in enumerate(zip(times, thumbs)):
         tile = Image.new("RGB", (thumb_width, thumb_height + label_height), "#111111")
         tile.paste(thumb, ((thumb_width - thumb.width) // 2, 0))
         draw = ImageDraw.Draw(tile)
@@ -1037,7 +1138,7 @@ def command_band(args):
     out_path = output_image(args.out)
     refuse_existing([out_path], args.overwrite)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    frame = grab_frame(video, timestamp)
+    frame = grab_frames(video, [timestamp])[0]
     _, y0, y1 = crop_band(frame, args.band_top, args.band_bottom)
     draw = ImageDraw.Draw(frame)
     line_width = max(3, frame.height // 300)
