@@ -2,6 +2,8 @@
 """把视频精确取帧并拼成字幕长图，支持烧录字幕与台词脚本两种模式。"""
 
 import argparse
+import atexit
+import functools
 import json
 import math
 import os
@@ -35,6 +37,10 @@ MAX_DUPLICATE_PIXEL_RATIO = 0.2
 TMP_DIR_ENV = "NSQI_TMP_DIR"
 # 由 main() 根据 --tmp-dir / 环境变量设置；None 表示系统默认。
 TMP_DIR = None
+# 没有时间索引、-ss 可能落到目标之后关键帧的容器（FFmpeg 报告的格式名）
+# → 取帧前转封装成哪种临时文件。FLV 的时间戳本来就是毫秒，用 mkv 能兼容它的老编码；
+# 其余用 mp4 保留原始时间精度。其他容器跳转可靠，不要加进来：AVI 等转封装后时间戳反而会变。
+REMUX_SUFFIXES = {"mpegts": ".mp4", "mpeg": ".mp4", "flv": ".mkv"}
 
 
 def ffmpeg(args, context="FFmpeg 处理失败"):
@@ -127,11 +133,67 @@ def resolve_tmp_dir(value=None):
     return str(path)
 
 
-def grab_frame(path, seconds, tmp_dir=None):
-    """先快速跳转，再精确解码 3 秒，避免长 GOP 视频错帧。"""
-    seconds = validate_time(seconds)
+def probe_input(path):
+    """返回 FFmpeg 识别出的容器格式名（不看扩展名）和起始时间；识别不了时为 None 和 0。"""
+    proc = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True)
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    name = re.search(r"^Input #0, (\S+), from ", stderr, re.M)
+    start = re.search(r"^\s*Duration: .*?start: (-?[\d.]+)", stderr, re.M)
+    return name.group(1) if name else None, float(start.group(1)) if start else 0.0
+
+
+@functools.lru_cache(maxsize=None)
+def seekable_source(path, tmp_dir=None):
+    """返回 (可跳转的文件, 时间偏移)；每个源只处理一次，临时文件在进程退出时删除。
+
+    跳转可靠的容器原样返回；TS、FLV 等先无损转封装（只复制画面，不重新编码）。
+    转封装不了时返回 (None, 0.0)，由 grab_frame 从头解码。
+    """
+    try:
+        suffix = REMUX_SUFFIXES.get(probe_input(path)[0])
+        if suffix is None:
+            return path, 0.0
+        folder = tempfile.mkdtemp(prefix="nsqi-", dir=tmp_dir)
+    except OSError:
+        return None, 0.0
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    target = os.path.join(folder, "source" + suffix)
+    print("源视频没有时间索引，先无损转封装成临时文件再取帧", file=sys.stderr)
+    # mp4 默认按毫秒记录起点；提高到 90 kHz 才不会丢精度。旧版 FFmpeg 没有这个选项，去掉重试。
+    precise = ["-movie_timescale", "90000"] if suffix == ".mp4" else []
+    for extra in ([precise, []] if precise else [[]]):
+        try:
+            ffmpeg(["-i", path, "-an", "-sn", "-dn", "-c", "copy", *extra, target])
+        except SystemExit as exc:
+            error = exc
+            continue
+        # 画面晚于片头开始时，FFmpeg 读临时文件会把第一帧当作 0 秒，取帧时要扣掉这段。
+        return target, probe_input(target)[1]
+    shutil.rmtree(folder, ignore_errors=True)
+    print(
+        f"转封装失败，改为从头解码取帧，长视频会很慢（空间不足可用 --tmp-dir 换目录）: {error}",
+        file=sys.stderr,
+    )
+    return None, 0.0
+
+
+def seek_args(path, seconds, tmp_dir=None):
+    """FFmpeg 的输入与跳转参数：先快速跳转，再精确解码 3 秒，避免长 GOP 视频错帧。"""
+    source, shift = seekable_source(str(path), tmp_dir)
+    if source is None:
+        return ["-i", str(path), "-ss", f"{seconds:.3f}"]
+    seconds = max(0.0, seconds - shift)
     preseek = max(0.0, seconds - 3.0)
-    offset = seconds - preseek
+    digits = 6 if shift else 3
+    return [
+        "-ss", f"{preseek:.{digits}f}", "-i", source,
+        "-ss", f"{seconds - preseek:.{digits}f}",
+    ]
+
+
+def grab_frame(path, seconds, tmp_dir=None):
+    """取指定时间点的一帧。"""
+    seconds = validate_time(seconds)
     tmp_dir = tmp_dir or TMP_DIR
     try:
         fd, tmp = tempfile.mkstemp(suffix=".png", dir=tmp_dir)
@@ -145,12 +207,7 @@ def grab_frame(path, seconds, tmp_dir=None):
     try:
         ffmpeg(
             [
-                "-ss",
-                f"{preseek:.3f}",
-                "-i",
-                str(path),
-                "-ss",
-                f"{offset:.3f}",
+                *seek_args(path, seconds, tmp_dir),
                 "-frames:v",
                 "1",
                 tmp,
