@@ -38,9 +38,10 @@ MAX_DUPLICATE_PIXEL_RATIO = 0.2
 TMP_DIR_ENV = "NSQI_TMP_DIR"
 # 由 main() 根据 --tmp-dir / 环境变量设置；None 表示系统默认。
 TMP_DIR = None
-# 批量取帧：相邻时间点间隔不超过 FRAME_GROUP_GAP 秒就共用一次解码，每组最多 FRAME_GROUP_SIZE 帧。
+# 批量取帧：相邻时间点间隔不超过 FRAME_GROUP_GAP 秒就共用一次解码，每组最多 FRAME_GROUP_SIZE 帧；
+# 组太大时默认总览的 24 帧只分成两组，多核用不满。
 FRAME_GROUP_GAP = 5.0
-FRAME_GROUP_SIZE = 12
+FRAME_GROUP_SIZE = 6
 # 同时运行的 FFmpeg 进程数上限；每个进程自己还会多线程解码，再多只是互相抢。
 FRAME_WORKERS = max(1, min(4, os.cpu_count() or 1))
 FFMPEG_SLOTS = threading.BoundedSemaphore(FRAME_WORKERS)
@@ -294,27 +295,38 @@ def grab_group(path, times, transform=None):
     source = frame_source(path)
     try:
         with tempfile.TemporaryDirectory(prefix="nsqi-", dir=TMP_DIR) as folder:
-            cmd = [
-                FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
-                *source.seek_args, "-ss", str(preseek), "-i", source.path,
-            ]
-            targets = []
-            for index, seconds in enumerate(times):
+            starts = []
+            for seconds in times:
                 # 与 grab_frame 一样，跳转点和偏移各自按毫秒舍入后再相加。
                 own_preseek = max(0.0, seconds - 3.0)
                 start = float(f"{own_preseek:.3f}") + float(f"{seconds - own_preseek:.3f}")
-                target = os.path.join(folder, f"{index}.png")
-                targets.append(target)
-                # trim 放在像素格式转换之前，跳过的帧不做无用转换；临时 PNG 用最低压缩，像素不变。
-                cmd += [
-                    "-vf", f"trim=start={start - preseek:.3f}",
-                    "-frames:v", "1", "-compression_level", "1", target,
-                ]
+                starts.append(f"{start - preseek:.3f}")
+
+            def passed(pts):
+                # 用整数 PTS 比较；浮点秒数在时间点恰好落在帧上时会错一帧。
+                return "+".join(f"gte({pts},round({start}/TB))" for start in starts)
+
+            # 每跨过一个时间点选中一帧，只走一路输出；每个时间点各开一路会慢很多。
+            # 选中的帧重排到 1000 秒一格、输出帧率 1/1000，避免 FFmpeg 按帧率补帧或丢帧。
+            chain = (
+                f"select='gt({passed('pts')},{passed('prev_pts')})',"
+                "settb=1/1000,setpts=N*1000000"
+            )
+            cmd = [
+                FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+                *source.seek_args, "-ss", str(preseek), "-i", source.path,
+                # 临时 PNG 用最低压缩，像素不变。
+                "-an", "-vf", chain, "-r", "1/1000", "-frames:v", str(len(times)),
+                "-compression_level", "1", os.path.join(folder, "%d.png"),
+            ]
             with FFMPEG_SLOTS:
                 subprocess.run(cmd, check=True, capture_output=True)
+            # 两个时间点落在同一帧、或超出片尾时帧数会对不上。
+            if len(os.listdir(folder)) != len(times):
+                return None
             images = []
-            for target in targets:
-                with Image.open(target) as opened:
+            for index in range(1, len(times) + 1):
+                with Image.open(os.path.join(folder, f"{index}.png")) as opened:
                     image = opened.convert("RGB")
                 images.append(transform(image) if transform else image)
             return images
