@@ -10,6 +10,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -35,6 +38,18 @@ MAX_DUPLICATE_PIXEL_RATIO = 0.2
 TMP_DIR_ENV = "NSQI_TMP_DIR"
 # 由 main() 根据 --tmp-dir / 环境变量设置；None 表示系统默认。
 TMP_DIR = None
+# 批量取帧：相邻时间点间隔不超过 FRAME_GROUP_GAP 秒就共用一次解码，每组最多 FRAME_GROUP_SIZE 帧。
+FRAME_GROUP_GAP = 5.0
+FRAME_GROUP_SIZE = 12
+# 同时运行的 FFmpeg 进程数上限；每个进程自己还会多线程解码，再多只是互相抢。
+FRAME_WORKERS = max(1, min(4, os.cpu_count() or 1))
+FFMPEG_SLOTS = threading.BoundedSemaphore(FRAME_WORKERS)
+# render 出多张图时，提前在后台取后面几张的画面；越多越占内存。
+PREFETCH_CARDS = 2
+# 只对带时间索引、跳转可靠的容器批量取帧（FFmpeg 报告的格式名）；其余逐帧取。
+BATCH_FORMATS = {"mp4", "matroska"}
+# 没有时间索引的容器：FFmpeg 会跳到目标之后的关键帧，取到错误画面且不报错，须先转封装。
+UNINDEXED_FORMATS = {"mpegts", "mpeg", "flv"}
 
 
 def ffmpeg(args, context="FFmpeg 处理失败"):
@@ -127,12 +142,100 @@ def resolve_tmp_dir(value=None):
     return str(path)
 
 
+def container_formats(path):
+    """FFmpeg 识别出的容器格式名（不看扩展名）；读不出来时为空集。"""
+    try:
+        proc = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True)
+    except OSError:
+        return set()
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    match = re.search(r"^Input #0, (\S+), from ", stderr, re.M)
+    return set(match.group(1).split(",")) if match else set()
+
+
+class FrameSource:
+    """实际用来取帧的文件：带索引的视频就是原文件，TS / FLV 等是无损转封装出的临时文件。"""
+
+    def __init__(self, path, tmp_dir=None):
+        self.path = str(path)
+        self.seek_args = []
+        self.folder = None
+        formats = container_formats(path)
+        self.batch = not BATCH_FORMATS.isdisjoint(formats)
+        unindexed = sorted(UNINDEXED_FORMATS & formats)
+        if unindexed:
+            self.remux(unindexed[0], tmp_dir)
+
+    def remux(self, name, tmp_dir):
+        print(f"提示: 源视频是 {name} 容器，没有时间索引，先无损转封装再取帧", file=sys.stderr)
+        detail = ""
+        try:
+            self.folder = tempfile.TemporaryDirectory(prefix="nsqi-", dir=tmp_dir)
+            # 个别旧编码（如 FLV1）装不进 mp4，再试 mkv。保留音轨，时间轴起点才与原文件一致。
+            # mp4 的起点偏移默认只精确到毫秒，落在帧边界上会差一帧，改用 1/90000 秒。
+            for suffix, options in (("mp4", ["-movie_timescale", "90000"]), ("mkv", [])):
+                target = os.path.join(self.folder.name, f"source.{suffix}")
+                proc = subprocess.run(
+                    [
+                        FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", self.path,
+                        "-map", "0:v:0", "-map", "0:a?", "-c", "copy", *options, target,
+                    ],
+                    capture_output=True,
+                )
+                if proc.returncode == 0:
+                    self.path = target
+                    self.batch = True
+                    # 画面可能晚于文件起点：按绝对时间跳转，不要再加上新文件自己的起点。
+                    self.seek_args = ["-seek_timestamp", "1"]
+                    return
+                Path(target).unlink(missing_ok=True)
+                lines = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
+                detail = "\n".join(lines[-4:])
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+        self.close()
+        raise SystemExit(
+            f"源视频是 {name} 容器，直接取帧会错位，自动转封装又失败:\n{detail or '没有返回错误详情'}\n"
+            f"请先把它转成 mp4；若是临时目录空间不足或不可写，用 --tmp-dir 或环境变量 {TMP_DIR_ENV} 指定其他目录"
+        )
+
+    def close(self):
+        if self.folder:
+            self.folder.cleanup()
+            self.folder = None
+
+
+FRAME_SOURCES = {}
+FRAME_SOURCES_LOCK = threading.Lock()
+
+
+def frame_source(path, tmp_dir=None):
+    """同一个视频只检查、转封装一次；临时文件由 close_frame_sources 清理。"""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        key = (str(path), None, None)
+    else:
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+    with FRAME_SOURCES_LOCK:
+        if key not in FRAME_SOURCES:
+            FRAME_SOURCES[key] = FrameSource(path, tmp_dir or TMP_DIR)
+        return FRAME_SOURCES[key]
+
+
+def close_frame_sources():
+    with FRAME_SOURCES_LOCK:
+        while FRAME_SOURCES:
+            FRAME_SOURCES.popitem()[1].close()
+
+
 def grab_frame(path, seconds, tmp_dir=None):
     """先快速跳转，再精确解码 3 秒，避免长 GOP 视频错帧。"""
     seconds = validate_time(seconds)
     preseek = max(0.0, seconds - 3.0)
     offset = seconds - preseek
     tmp_dir = tmp_dir or TMP_DIR
+    source = frame_source(path, tmp_dir)
     try:
         fd, tmp = tempfile.mkstemp(suffix=".png", dir=tmp_dir)
     except OSError as exc:
@@ -145,10 +248,11 @@ def grab_frame(path, seconds, tmp_dir=None):
     try:
         ffmpeg(
             [
+                *source.seek_args,
                 "-ss",
                 f"{preseek:.3f}",
                 "-i",
-                str(path),
+                source.path,
                 "-ss",
                 f"{offset:.3f}",
                 "-frames:v",
@@ -168,13 +272,119 @@ def grab_frame(path, seconds, tmp_dir=None):
             os.unlink(tmp)
 
 
+def group_times(times):
+    """把递增的时间点切成若干组，组内共用一次解码。"""
+    groups = []
+    for seconds in times:
+        if (
+            groups
+            and 0 <= seconds - groups[-1][-1] <= FRAME_GROUP_GAP
+            and len(groups[-1]) < FRAME_GROUP_SIZE
+        ):
+            groups[-1].append(seconds)
+        else:
+            groups.append([seconds])
+    return groups
+
+
+def grab_group(path, times, transform=None):
+    """一次解码取出一组相近的帧，选帧规则与 grab_frame 相同；任何一帧没取到就返回 None。"""
+    # 跳转点取整秒：时间戳换算没有舍入，选中的帧才与逐帧取帧完全一致。
+    preseek = math.floor(max(0.0, times[0] - 3.0))
+    source = frame_source(path)
+    try:
+        with tempfile.TemporaryDirectory(prefix="nsqi-", dir=TMP_DIR) as folder:
+            cmd = [
+                FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+                *source.seek_args, "-ss", str(preseek), "-i", source.path,
+            ]
+            targets = []
+            for index, seconds in enumerate(times):
+                # 与 grab_frame 一样，跳转点和偏移各自按毫秒舍入后再相加。
+                own_preseek = max(0.0, seconds - 3.0)
+                start = float(f"{own_preseek:.3f}") + float(f"{seconds - own_preseek:.3f}")
+                target = os.path.join(folder, f"{index}.png")
+                targets.append(target)
+                # trim 放在像素格式转换之前，跳过的帧不做无用转换；临时 PNG 用最低压缩，像素不变。
+                cmd += [
+                    "-vf", f"trim=start={start - preseek:.3f}",
+                    "-frames:v", "1", "-compression_level", "1", target,
+                ]
+            with FFMPEG_SLOTS:
+                subprocess.run(cmd, check=True, capture_output=True)
+            images = []
+            for target in targets:
+                with Image.open(target) as opened:
+                    image = opened.convert("RGB")
+                images.append(transform(image) if transform else image)
+            return images
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def grab_batches(path, groups, transform=None):
+    """并行取各组画面；不能批量或没取到的组为 None。"""
+    if sum(map(len, groups)) < 2 or not frame_source(path).batch:
+        return [None] * len(groups)
+    with ThreadPoolExecutor(FRAME_WORKERS) as pool:
+        return list(pool.map(lambda group: grab_group(path, group, transform), groups))
+
+
+def grab_frames(path, times, transform=None):
+    """按顺序取多帧；相近的时间点共用一次解码，不同组并行。
+
+    transform 在取到每帧后立即执行（例如缩成缩略图），避免同时持有大量原尺寸画面。
+    某一组批量取帧失败时退回逐帧的 grab_frame，由它给出带时间点的报错。
+    """
+    groups = group_times([validate_time(seconds) for seconds in times])
+    frames = []
+    for group, batch in zip(groups, grab_batches(path, groups, transform)):
+        if batch is None:
+            batch = [grab_frame(path, seconds) for seconds in group]
+            if transform:
+                batch = [transform(frame) for frame in batch]
+        frames.extend(batch)
+    return frames
+
+
+def prefetch_cards(path, cards):
+    """按顺序逐张给出每张图的画面，并在后台提前取后面 PREFETCH_CARDS 张。
+
+    没取全的图给 None，由 render_one 自己重取并报错，失败仍只算在那一张头上。
+    """
+    def load(times):
+        batches = grab_batches(path, group_times(times))
+        if any(batch is None for batch in batches):
+            return None
+        return [frame for batch in batches for frame in batch]
+
+    waiting = iter(cards)
+    queue = deque()
+    pool = ThreadPoolExecutor(PREFETCH_CARDS)
+    try:
+        while True:
+            for times in waiting:
+                queue.append(pool.submit(load, times))
+                if len(queue) > PREFETCH_CARDS:
+                    break
+            if not queue:
+                return
+            yield queue.popleft().result()
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
+def compare_thumbnail(image, width=160):
+    """查重用的灰度缩略图。"""
+    height = max(1, round(image.height * width / image.width))
+    return image.convert("L").resize((width, height), Image.Resampling.BILINEAR)
+
+
 def changed_ratio(a, b, width=160):
     """两张图在灰度缩略图上明显变化的像素占比。"""
-    height = max(1, round(a.height * width / a.width))
-    a = a.convert("L").resize((width, height), Image.Resampling.BILINEAR)
-    b = b.convert("L").resize((width, height), Image.Resampling.BILINEAR)
+    a, b = compare_thumbnail(a, width), compare_thumbnail(b, width)
     diff = ImageChops.difference(a, b).point(lambda v: 255 if v > DIFF_LEVEL else 0)
-    return diff.histogram()[255] / (width * height)
+    return diff.histogram()[255] / (a.width * a.height)
 
 
 def ensure_distinct_frames(frames, times, bands=None, ratio=None):
@@ -186,6 +396,9 @@ def ensure_distinct_frames(frames, times, bands=None, ratio=None):
     if len(frames) < 2:
         return
     ratio = DUPLICATE_PIXEL_RATIO if ratio is None else ratio
+    # 两两比较前先各缩一次；changed_ratio 对已缩好的图不会再改变像素。
+    frames = [compare_thumbnail(frame) for frame in frames]
+    bands = [compare_thumbnail(band) for band in bands or []]
     if all(changed_ratio(frames[0], frame) < ratio for frame in frames[1:]):
         listed = "、".join(f"{t:.2f}s" for t in times)
         raise SystemExit(
@@ -709,9 +922,10 @@ def render_one(
     video, times, out_path, aspect, out_width, top, bottom, hero_fraction,
     layout="natural", fit="crop", crop_center=0.5, check_duplicates=False,
     hero_zoom=1.0, strip_gap=0, hero_divider="none", duplicate_ratio=None,
+    frames=None,
 ):
     times = normalize_times(times)
-    frames = [grab_frame(video, seconds) for seconds in times]
+    frames = frames or grab_frames(video, times)
     first = frames[0]
     first_band, _, subtitle_bottom = crop_band(first, top, bottom)
     bands = [crop_band(frame, top, bottom)[0] for frame in frames[1:]]
@@ -772,8 +986,8 @@ def scripted_render_one(
     duplicate_ratio=None,
 ):
     frames = [
-        crop_band(grab_frame(video, line["t"]), frame_top, frame_bottom)[0]
-        for line in lines
+        crop_band(frame, frame_top, frame_bottom)[0]
+        for frame in grab_frames(video, [line["t"] for line in lines])
     ]
     if check_duplicates:
         ensure_distinct_frames(
@@ -988,11 +1202,13 @@ def sample_contact_sheet(video, times, out_path, video_size, columns, thumb_widt
         (columns * thumb_width, rows * (thumb_height + label_height)),
         "#111111",
     )
-    for index, seconds in enumerate(times):
-        frame = grab_frame(video, seconds)
-        thumb = ImageOps.contain(
+    thumbs = grab_frames(
+        video, times,
+        lambda frame: ImageOps.contain(
             frame, (thumb_width, thumb_height), Image.Resampling.LANCZOS
-        )
+        ),
+    )
+    for index, (seconds, thumb) in enumerate(zip(times, thumbs)):
         tile = Image.new("RGB", (thumb_width, thumb_height + label_height), "#111111")
         tile.paste(thumb, ((thumb_width - thumb.width) // 2, 0))
         draw = ImageDraw.Draw(tile)
@@ -1183,7 +1399,11 @@ def command_render(args):
 
     keep_going = args.keep_going or args.resume
     failures = []
-    for (index, title, times), out_path in pending:
+    if pending:
+        # 转封装失败对每张图都一样：先处理源视频，别等进了逐张渲染的循环才中止。
+        frame_source(video)
+    card_frames = prefetch_cards(video, [times for (_, _, times), _ in pending])
+    for ((index, title, times), out_path), frames in zip(pending, card_frames):
         try:
             render_one(
                 video,
@@ -1202,6 +1422,7 @@ def command_render(args):
                 strip_gap=args.strip_gap,
                 hero_divider=args.hero_divider,
                 duplicate_ratio=args.duplicate_ratio,
+                frames=frames,
             )
         except (Exception, SystemExit) as exc:
             if not keep_going:
@@ -1510,7 +1731,10 @@ def main():
     if hasattr(args, "tmp_dir"):
         global TMP_DIR
         TMP_DIR = resolve_tmp_dir(args.tmp_dir)
-    args.func(args)
+    try:
+        args.func(args)
+    finally:
+        close_frame_sources()
 
 
 if __name__ == "__main__":
