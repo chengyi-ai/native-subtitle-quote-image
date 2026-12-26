@@ -49,6 +49,28 @@ class BatchFrameTests(unittest.TestCase):
             frames = stitch.grab_frames(self.video, times)
         self.assertEqual([frame.tobytes() for frame in frames], expected)
 
+    def test_low_fps_and_frame_boundaries_match_single_frames(self):
+        # 低帧率最容易被补帧或丢帧；整数秒恰好落在帧边界上。
+        video = Path(self.tmp.name) / "slow.mkv"
+        subprocess.run(
+            [stitch.FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc2=s=320x180:r=1/2:d=40",
+             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(video)],
+            check=True,
+        )
+        times = [0.0, 2.0, 5.1, 8.0, 12.0, 16.5, 20.0, 24.0]
+        expected = [stitch.grab_frame(video, seconds).tobytes() for seconds in times]
+        with mock.patch.object(stitch, "grab_frame", side_effect=AssertionError("不应退回逐帧")):
+            frames = stitch.grab_frames(video, times)
+        self.assertEqual([frame.tobytes() for frame in frames], expected)
+
+    def test_two_times_on_the_same_frame_fall_back(self):
+        times = [5.001, 5.002]
+        self.assertIsNone(stitch.grab_group(self.video, times))
+        first, second = stitch.grab_frames(self.video, times)
+        self.assertEqual(first.tobytes(), second.tobytes())
+        self.assertEqual(first.tobytes(), stitch.grab_frame(self.video, 5.001).tobytes())
+
     def test_missing_frame_falls_back_to_single_error(self):
         self.assertIsNone(stitch.grab_group(self.video, [14.0, 30.0]))
         with self.assertRaisesRegex(SystemExit, "30.00s"):
