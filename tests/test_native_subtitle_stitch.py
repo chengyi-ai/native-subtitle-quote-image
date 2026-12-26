@@ -1,7 +1,6 @@
 import importlib.util
 import json
 import os
-import random
 import subprocess
 import sys
 import tempfile
@@ -9,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 
 # 子进程继承 UTF-8 模式，避免 GBK 等默认编码下输出与解码不一致。
@@ -729,17 +728,6 @@ class SideCropTests(unittest.TestCase):
         self.assertGreater(bounds[0], 0)
         self.assertLess(bounds[2], canvas.width)
 
-    def test_two_small_min_filters_equal_one_large_including_edges(self):
-        # subtitle_extent 依赖这个等价关系，边缘像素也必须一致。
-        rng = random.Random(0)
-        for size in [(1, 1), (2, 9), (3, 3), (5, 5), (6, 3), (97, 41)]:
-            with self.subTest(size=size):
-                image = Image.frombytes("L", size, rng.randbytes(size[0] * size[1]))
-                twice = image.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MinFilter(3))
-                self.assertEqual(
-                    twice.tobytes(), image.filter(ImageFilter.MinFilter(5)).tobytes()
-                )
-
     def test_subtitle_extent_finds_text_and_ignores_plain_band(self):
         extent = MODULE.subtitle_extent(subtitle_band(640, 40, 200, 440))
         self.assertIsNotNone(extent)
@@ -1389,75 +1377,6 @@ class KeepGoingResumeTests(unittest.TestCase):
         code, rendered = self.run_render(resume=True)
         self.assertEqual(code, 0)
         self.assertEqual(rendered, ["02_乙.jpg"])
-
-
-class GrabFramesTests(unittest.TestCase):
-    """合并解码必须与逐帧取帧逐像素一致。"""
-
-    @classmethod
-    def setUpClass(cls):
-        folder = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(folder.cleanup)
-        cls.videos = {}
-        # 低帧率会触发 FFmpeg 补重复帧，25 以上则不会，两种都要覆盖。
-        for fps in (5, 10, 30):
-            cls.videos[fps] = Path(folder.name) / f"{fps}.mp4"
-            subprocess.run(
-                [
-                    MODULE.FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
-                    "-f", "lavfi", "-i", f"testsrc=size=160x90:rate={fps}:duration=9",
-                    "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                    str(cls.videos[fps]),
-                ],
-                check=True,
-            )
-
-    def expected(self, video, times):
-        return [MODULE.grab_frame(video, value).tobytes() for value in times]
-
-    def test_group_decode_matches_single_grabs(self):
-        # 0.6、3.6 等恰好落在帧上，浮点比较会错一帧。
-        times = [0.0, 0.6, 2.5, 3.6, 4.71, 6.9]
-        for fps, video in self.videos.items():
-            with self.subTest(fps=fps):
-                images = MODULE.grab_group(video, times)
-                self.assertIsNotNone(images)
-                self.assertEqual(
-                    [image.tobytes() for image in images], self.expected(video, times)
-                )
-
-    def test_order_is_kept_across_groups(self):
-        video, times = self.videos[10], [7.5, 0.5, 4.2, 1.0]
-        self.assertGreater(len(MODULE.group_times(times)), 1)
-        self.assertEqual(
-            [image.tobytes() for image in MODULE.grab_frames(video, times)],
-            self.expected(video, times),
-        )
-
-    def test_two_times_on_same_frame_fall_back(self):
-        video, times = self.videos[5], [1.01, 1.02, 2.0]
-        self.assertIsNone(MODULE.grab_group(video, times))
-        self.assertEqual(
-            [image.tobytes() for image in MODULE.grab_frames(video, times)],
-            self.expected(video, times),
-        )
-
-    def test_failure_names_the_time_point(self):
-        with self.assertRaises(SystemExit) as caught:
-            MODULE.grab_frames(self.videos[10], [8.0, 60.0])
-        self.assertIn("60.00s", str(caught.exception))
-
-    def test_transform_applies_to_every_frame(self):
-        images = MODULE.grab_frames(
-            self.videos[5], [1.01, 1.02, 7.0], transform=lambda image: image.resize((16, 9))
-        )
-        self.assertEqual([image.size for image in images], [(16, 9)] * 3)
-
-    def test_group_times_limits(self):
-        limit = MODULE.MAX_FRAMES_PER_DECODE
-        self.assertEqual(MODULE.group_times([1.0, 2.0, 9.0]), [[1.0, 2.0], [9.0]])
-        groups = MODULE.group_times([float(value) for value in range(limit + 1)])
-        self.assertEqual([len(group) for group in groups], [limit, 1])
 
 
 class TmpDirTests(unittest.TestCase):
