@@ -51,6 +51,9 @@ PREFETCH_CARDS = 2
 BATCH_FORMATS = {"mp4", "matroska"}
 # 没有时间索引的容器：FFmpeg 会跳到目标之后的关键帧，取到错误画面且不报错，须先转封装。
 UNINDEXED_FORMATS = {"mpegts", "mpeg", "flv"}
+# 跳转可能落到目标之后（或落在非关键帧上）且不报错，但时间戳可信的容器：每次先核对落点。
+# AVI 的 B 帧没有 pts，无损转封装成 mkv 会失败，成 mp4 时首尾几帧时间戳不对，所以不走转封装。
+CHECKED_SEEK_FORMATS = {"avi", "wtv"}
 
 
 def ffmpeg(args, context="FFmpeg 处理失败"):
@@ -143,26 +146,29 @@ def resolve_tmp_dir(value=None):
     return str(path)
 
 
-def container_formats(path):
-    """FFmpeg 识别出的容器格式名（不看扩展名）；读不出来时为空集。"""
+def container_info(path):
+    """FFmpeg 识别出的容器格式名（不看扩展名）和起点秒数；读不出来时为空集和 0。"""
     try:
         proc = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path)], capture_output=True)
     except OSError:
-        return set()
+        return set(), 0.0
     stderr = proc.stderr.decode("utf-8", errors="replace")
     match = re.search(r"^Input #0, (\S+), from ", stderr, re.M)
-    return set(match.group(1).split(",")) if match else set()
+    start = re.search(r"^  Duration: .*?, start: (-?[\d.]+)", stderr, re.M)
+    return set(match.group(1).split(",")) if match else set(), float(start.group(1)) if start else 0.0
 
 
 class FrameSource:
-    """实际用来取帧的文件：带索引的视频就是原文件，TS / FLV 等是无损转封装出的临时文件。"""
+    """实际用来取帧的文件：TS / FLV 等是无损转封装出的临时文件，其余就是原文件。"""
 
     def __init__(self, path, tmp_dir=None):
         self.path = str(path)
         self.seek_args = []
         self.folder = None
-        formats = container_formats(path)
-        self.batch = not BATCH_FORMATS.isdisjoint(formats)
+        formats, self.start = container_info(path)
+        self.checked = not CHECKED_SEEK_FORMATS.isdisjoint(formats)
+        self.warned = False
+        self.batch = self.checked or not BATCH_FORMATS.isdisjoint(formats)
         unindexed = sorted(UNINDEXED_FORMATS & formats)
         if unindexed:
             self.remux(unindexed[0], tmp_dir)
@@ -199,6 +205,40 @@ class FrameSource:
             f"源视频是 {name} 容器，直接取帧会错位，自动转封装又失败:\n{detail or '没有返回错误详情'}\n"
             f"请先把它转成 mp4；若是临时目录空间不足或不可写，用 --tmp-dir 或环境变量 {TMP_DIR_ENV} 指定其他目录"
         )
+
+    def checked_input(self, seconds):
+        """checked 容器取 seconds 及之后画面的输入参数；时间戳保持原值，不随跳转点平移。"""
+        preseek = math.floor(max(0.0, seconds - 3.0))
+        # 有 B 帧时 FFmpeg 会再往前多跳一点，从 0 跳转反而落到下一个关键帧；开头几秒直接从头解码。
+        if preseek:
+            seek = ["-copyts", "-noaccurate_seek", "-ss", str(preseek), "-i", self.path]
+            if self.lands_before(seek, seconds):
+                return seek
+            if not self.warned:
+                self.warned = True
+                print(
+                    "提示: 源视频的索引缺失或不可靠，改为从头解码取帧，时间点越靠后越慢；"
+                    "可先转成 mp4 再处理（时间点可能差一两帧，需重新核对）",
+                    file=sys.stderr,
+                )
+        return ["-copyts", "-i", self.path]
+
+    def lands_before(self, seek, seconds):
+        """跳转后解出的第一帧是否为关键帧、且不晚于 seconds。"""
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", *seek, "-an", "-vf", "showinfo", "-frames:v", "1", "-f", "null", "-"],
+            capture_output=True,
+        )
+        frame = re.search(rb" pts_time:(-?[\d.]+) .*?iskey:1", proc.stderr)
+        return bool(frame) and float(frame.group(1)) <= self.start + seconds
+
+    def reached(self, seconds, pts="pts"):
+        """checked 容器的选帧条件：时间戳不早于 seconds。
+
+        AVI 的时间基粗到一帧一格，FFmpeg 自己的 -ss 会四舍五入而早取一帧，这里向上取整；
+        减去的微秒用来抵消起点只显示到 6 位小数的误差。
+        """
+        return f"gte({pts},ceil({self.start + seconds - 1e-6:.6f}/TB-0.001))"
 
     def close(self):
         if self.folder:
@@ -247,15 +287,18 @@ def grab_frame(path, seconds, tmp_dir=None):
         ) from None
     os.close(fd)
     try:
+        if source.checked:
+            select = [
+                *source.checked_input(seconds),
+                "-an", "-vf", f"select='{source.reached(round(seconds, 3))}',setpts=N",
+            ]
+        else:
+            select = [
+                *source.seek_args, "-ss", f"{preseek:.3f}", "-i", source.path, "-ss", f"{offset:.3f}",
+            ]
         ffmpeg(
             [
-                *source.seek_args,
-                "-ss",
-                f"{preseek:.3f}",
-                "-i",
-                source.path,
-                "-ss",
-                f"{offset:.3f}",
+                *select,
                 "-frames:v",
                 "1",
                 tmp,
@@ -303,6 +346,8 @@ def grab_group(path, times, transform=None):
                 starts.append(f"{start - preseek:.3f}")
 
             def passed(pts):
+                if source.checked:
+                    return "+".join(source.reached(round(seconds, 3), pts) for seconds in times)
                 # 用整数 PTS 比较；浮点秒数在时间点恰好落在帧上时会错一帧。
                 return "+".join(f"gte({pts},round({start}/TB))" for start in starts)
 
@@ -312,9 +357,12 @@ def grab_group(path, times, transform=None):
                 f"select='gt({passed('pts')},{passed('prev_pts')})',"
                 "settb=1/1000,setpts=N*1000000"
             )
+            if source.checked:
+                inputs = source.checked_input(times[0])
+            else:
+                inputs = [*source.seek_args, "-ss", str(preseek), "-i", source.path]
             cmd = [
-                FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
-                *source.seek_args, "-ss", str(preseek), "-i", source.path,
+                FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *inputs,
                 # 临时 PNG 用最低压缩，像素不变。
                 "-an", "-vf", chain, "-r", "1/1000", "-frames:v", str(len(times)),
                 "-compression_level", "1", os.path.join(folder, "%d.png"),
