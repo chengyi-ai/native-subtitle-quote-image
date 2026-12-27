@@ -864,7 +864,9 @@ def subtitle_extent(band):
     gray = rgb.convert("L")
     bright = gray.point(lambda p: 255 if p >= 200 else 0)
     neutral = rgb.convert("HSV").getchannel("S").point(lambda p: 255 if p <= 70 else 0)
-    contrast = ImageChops.subtract(gray, gray.filter(ImageFilter.MinFilter(5)))
+    # 两次 3x3 最小值等于一次 5x5，但快一倍。
+    darkest = gray.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MinFilter(3))
+    contrast = ImageChops.subtract(gray, darkest)
     edged = contrast.point(lambda p: 255 if p >= 60 else 0)
     mask = ImageChops.multiply(ImageChops.multiply(bright, neutral), edged)
     # BOX 缩成一行即每列的文字像素占比。

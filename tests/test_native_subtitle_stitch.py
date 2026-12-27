@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -8,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 
 # 子进程继承 UTF-8 模式，避免 GBK 等默认编码下输出与解码不一致。
@@ -727,6 +728,17 @@ class SideCropTests(unittest.TestCase):
         self.assertIsNotNone(bounds)
         self.assertGreater(bounds[0], 0)
         self.assertLess(bounds[2], canvas.width)
+
+    def test_two_small_min_filters_equal_one_large_including_edges(self):
+        # subtitle_extent 依赖这个等价关系，边缘像素也必须一致。
+        rng = random.Random(0)
+        for size in [(1, 1), (2, 9), (3, 3), (5, 5), (6, 3), (97, 41)]:
+            with self.subTest(size=size):
+                image = Image.frombytes("L", size, rng.randbytes(size[0] * size[1]))
+                twice = image.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MinFilter(3))
+                self.assertEqual(
+                    twice.tobytes(), image.filter(ImageFilter.MinFilter(5)).tobytes()
+                )
 
     def test_subtitle_extent_finds_text_and_ignores_plain_band(self):
         extent = MODULE.subtitle_extent(subtitle_band(640, 40, 200, 440))
