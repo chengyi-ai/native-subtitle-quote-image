@@ -143,6 +143,15 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(result[0], "custom.ttf")
         self.assertEqual(result[1:3], MODULE.KOREAN_FONT_CANDIDATES)
 
+    def test_unreadable_user_font_is_not_silently_replaced(self):
+        with tempfile.TemporaryDirectory() as folder:
+            broken = Path(folder) / "坏字体.ttf"
+            broken.write_bytes(b"not a font")
+            for text in ("中文", "hello"):
+                with self.subTest(text=text):
+                    with self.assertRaisesRegex(SystemExit, "--font 指定的字体无法读取"):
+                        MODULE.load_subtitle_font(str(broken), 20, text)
+
     def test_font_candidates_unchanged_for_chinese_and_japanese(self):
         for text in ("中文台词", "かな"):
             self.assertEqual(

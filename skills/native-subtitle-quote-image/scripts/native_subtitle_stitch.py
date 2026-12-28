@@ -567,6 +567,12 @@ def load_subtitle_font(path, size, text):
         try:
             return ImageFont.truetype(candidate, size)
         except OSError:
+            if candidate == path:
+                # 不悄悄换成系统字体：用户指定字体往往是为了授权或风格。
+                raise SystemExit(
+                    f"--font 指定的字体无法读取: {path}；请换一个有效的字体文件，"
+                    "或去掉 --font 使用系统字体"
+                ) from None
             continue
     if contains_cjk(text):
         raise SystemExit(
