@@ -81,6 +81,7 @@ def input_file(value, label):
 def output_image(value):
     """取帧前确认 --out 能存成图片，免得处理完才在保存时崩溃。"""
     path = Path(value).expanduser().resolve()
+    check_output_paths([path])
     if path.is_dir():
         raise SystemExit(f"--out 必须是图片文件，不能是目录: {path}")
     if Image.registered_extensions().get(path.suffix.lower()) not in Image.SAVE:
@@ -1278,11 +1279,33 @@ def sample_contact_sheet(video, times, out_path, video_size, columns, thumb_widt
         x = (index % columns) * thumb_width
         y = (index // columns) * (thumb_height + label_height)
         sheet.paste(tile, (x, y))
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out_path, quality=90, subsampling=0)
 
 
+def make_output_dir(path):
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise SystemExit(
+            f"无法创建输出目录 {path}: {exc.strerror or exc}\n请检查这个路径上是否已有同名文件、是否有写入权限"
+        ) from None
+
+
+def check_output_paths(paths):
+    """动手渲染前先确认系统接受这些路径，免得做到一半才因文件名过长中止。"""
+    for path in paths:
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise SystemExit(
+                f"无法使用输出路径 {path}: {exc.strerror or exc}\n文件名过长时请缩短 manifest 的 title 或 --out"
+            ) from None
+
+
 def refuse_existing(paths, overwrite):
+    check_output_paths(paths)
     existing = [path for path in paths if path.exists()]
     if existing and not overwrite:
         listed = "\n".join(f"- {path}" for path in existing[:8])
@@ -1314,7 +1337,7 @@ def command_band(args):
         raise SystemExit(f"--time 必须小于视频时长 {duration:.2f}s")
     out_path = output_image(args.out)
     refuse_existing([out_path], args.overwrite)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    make_output_dir(out_path.parent)
     frame = grab_frame(video, timestamp)
     _, y0, y1 = crop_band(frame, args.band_top, args.band_bottom)
     draw = ImageDraw.Draw(frame)
@@ -1407,6 +1430,7 @@ def command_sample(args):
         raise SystemExit("--thumb-width 不能小于 120")
     out_path = output_image(args.out)
     refuse_existing([out_path], args.overwrite)
+    make_output_dir(out_path.parent)
     sample_contact_sheet(
         video, times, out_path, (width, height), args.columns, args.thumb_width
     )
@@ -1438,12 +1462,13 @@ def command_render(args):
         jobs.append((index, title, times))
 
     out_dir = Path(args.out_dir).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    make_output_dir(out_dir)
     outputs = [out_dir / f"{index:02d}_{title}.jpg" for index, title, _ in jobs]
     manifest_target = out_dir / "原生字幕时间点.json"
     contact_target = out_dir / "final_contact_sheet.jpg"
     report_target = out_dir / FAILURE_REPORT
     if args.resume:
+        check_output_paths(outputs)
         # 续跑只补缺失或损坏的卡；已有的有效图保留，总览图与时间点文件重新生成。
         # 待补的卡要么不存在、要么已确认损坏，不是成品，无需 --overwrite 即可重渲。
         pending = [
@@ -1529,7 +1554,7 @@ def command_render_script(args):
             raise SystemExit("--six-line-card 需要恰好 6 句已核对台词")
     out_path = output_image(args.out)
     refuse_existing([out_path], args.overwrite)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    make_output_dir(out_path.parent)
     font_path = None
     if args.font:
         font_path = str(input_file(args.font, "字体"))

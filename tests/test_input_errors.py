@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,6 +38,7 @@ class InputErrorTests(unittest.TestCase):
         with mock.patch("sys.argv", argv), \
                 mock.patch.object(stitch, "video_metadata", return_value=(640, 360, 8.0)), \
                 mock.patch.object(stitch, "grab_frame", side_effect=AssertionError("不应开始取帧")), \
+                mock.patch.object(stitch, "frame_source", side_effect=AssertionError("不应开始取帧")), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(SystemExit, expected):
                 stitch.main()
@@ -61,6 +63,40 @@ class InputErrorTests(unittest.TestCase):
         self.assert_rejected(
             "台词脚本 不是 UTF-8", "render-script", "--script", self.gbk,
             "--out", self.dir / "o.jpg",
+        )
+
+    def test_overlong_title_stops_before_rendering(self):
+        manifest = self.dir / "long.json"
+        manifest.write_text(
+            json.dumps({"images": [
+                {"title": "正常", "times": [1, 3]},
+                {"title": "长" * 300, "times": [4, 6]},
+            ]}),
+            encoding="utf-8",
+        )
+        for flag in ((), ("--keep-going",), ("--resume",)):
+            with self.subTest(flag=flag):
+                self.assert_rejected(
+                    "缩短 manifest 的 title", "render", "--manifest", manifest,
+                    "--out-dir", self.dir / "o", *flag,
+                )
+
+    def test_overlong_output_name(self):
+        self.assert_rejected("文件名过长", "sample", "--out", self.dir / ("长" * 300 + ".jpg"))
+
+    def test_output_dir_blocked_by_file(self):
+        manifest = self.dir / "m.json"
+        manifest.write_text('{"images": [{"title": "a", "times": [1, 3]}]}', encoding="utf-8")
+        blocker = self.dir / "占用"
+        blocker.touch()
+        expected = "无法创建输出目录"
+        self.assert_rejected(
+            expected, "render", "--manifest", manifest, "--out-dir", blocker
+        )
+        self.assert_rejected(expected, "sample", "--out", blocker / "x.jpg")
+        self.assert_rejected(expected, "band", "-t", 1, "--out", blocker / "x.jpg")
+        self.assert_rejected(
+            expected, "render-script", "--script", self.good, "--out", blocker / "x.jpg"
         )
 
     def test_supported_formats_still_accepted(self):
